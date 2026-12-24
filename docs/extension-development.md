@@ -65,34 +65,6 @@ def create():
 | `add_health_check` | 健康检查 |
 | `add_resource_path` | 资源路径 |
 
-### 社区版不提供的扩展面
-
-下面这些扩展面在 v1 里有，社区版从 v2.0.0 起不提供，使用时会被拒绝：
-
-| 扩展面 | 写法 | 拒绝时机 |
-|---|---|---|
-| 插件中间件 | `add_middleware` | 执行 `register()` 时 |
-| 插件后台进程 | Manifest 中的 `[[processes]]` | 安装预检和加载时 |
-| 记忆 | `capabilities` 中的 `memory` 或 `memory.*` | 安装预检和加载时 |
-| 记忆 | `add_memory_provider`、`add_memory_scope_authorizer` | 执行 `register()` 时 |
-| 持久工作区 | `capabilities` 中的 `workspace` 或 `workspace.*` | 安装预检和加载时 |
-| 持久工作区 | `add_workspace_provider`、`add_workspace_scope_authorizer` | 执行 `register()` 时 |
-| 任务级模型配置 | `create_task` 或创建任务的 HTTP 请求带 `node_model_overrides`、`node_model_params_overrides` | 创建任务时 |
-| 产品助手会话 | `runtime.session_runtime` | 读取该属性时 |
-
-报错格式为“社区版不提供这项扩展面：名称（写法）”，例如：
-
-```text
-社区版不提供这项扩展面：插件中间件（add_middleware）
-```
-
-安装预检时被拒绝的插件不会安装。已经在本机的插件在加载或执行 `register()` 时被拒绝，会进入 `degraded`。
-注册方法不存在时抛出的是 `AttributeError`，可以先用 `hasattr()` 判断。
-
-其他未列出的登记方法或建任务参数同样不可用，报错里会写明名称。
-
-旧数据里的产品助手会话不出现在会话列表中，访问时返回 403 并说明社区版不支持，原文件不改动。
-
 ### 模型供应商
 
 插件可以提供模型供应商：在 `capabilities` 中声明 `model.providers`，并用 `add_router` 注册供应商的路由。

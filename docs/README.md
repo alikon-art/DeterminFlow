@@ -3,8 +3,7 @@
 产品定位见 [`../PRODUCT.md`](../PRODUCT.md)，插件页面与设置的设计说明见 [`../DESIGN.md`](../DESIGN.md)，
 许可说明见 [`../LICENSING.md`](../LICENSING.md)。
 
-这些文档说明 Core 的行为和插件开发约定。文中提到的 HTTP 路径、事件和数据结构是界面、插件与 Core 之间的内部约定，
-可能随版本变化，不是对外集成接口的文档。
+这些文档说明 Core 的运行机制与插件开发约定。
 
 ## 架构与 Workflow
 
@@ -52,4 +51,4 @@
 |---|---|
 | [core-account-profile.md](core-account-profile.md) | 统一账户的公开资料 |
 | [resource-marketplace.md](resource-marketplace.md) | 资源广场、Skill 安装更新与投稿 |
-| [community-updates.md](community-updates.md) | 社区版各版本更新 |
+| [community-updates.md](community-updates.md) | 各版本更新摘要 |

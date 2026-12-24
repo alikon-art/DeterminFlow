@@ -47,10 +47,6 @@
 - 为客户做项目，交付物里包含 DeterminFlow。
 - 其他拿不准的用法。
 
-### 服务器部署
-
-社区版仅面向个人桌面场景设计，不提供服务器部署包、Web 界面、多用户能力或部署支持。企业如需开箱即用的服务端集中部署版本（含 Web 界面与技术支持），请联系商业授权。
-
 ### 联系方式
 
 商业授权和许可问题：[alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation)
@@ -101,13 +97,6 @@ These depend on the details, so please contact us first to confirm whether a com
 - A product or service offered to others free of charge but run by a company, or used to promote a paid business.
 - Client projects whose deliverables include DeterminFlow.
 - Any other use you are unsure about.
-
-### Server deployment
-
-The Community Edition is designed for personal desktop use only and does not provide server deployment
-packages, a web interface, multi-user capabilities, or deployment support. If your organization needs a turnkey
-central server deployment (including a web interface and technical support), contact us about a commercial
-license.
 
 ### Contact
 

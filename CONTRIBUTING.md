@@ -17,11 +17,9 @@
 
 ## 在本机修改和验证
 
-许可证允许为个人用途和公司内部用途修改源码。按 [README](README.md#从源码运行) 准备好 Python 环境后运行：
+按 [README](README.md#从源码运行) 准备好 Python 环境后运行：
 
 ```bash
 uv pip install -r requirements-dev.lock
 .venv/bin/python -m pytest -q -n 3 --dist=loadfile
 ```
-
-本仓库不含界面源码，从源码运行只启动本机接口。

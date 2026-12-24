@@ -13,9 +13,6 @@ Package 是它的 Git 分发、安装、版本锁定和管理层。
 - 官方来源按完整 canonical URL 精确匹配并视为可信。
 - 非官方来源必须由用户显式确认风险；Plugin 代码、依赖和子进程均可能取得与
   DeterminFlow 相同的权限。
-- 社区版不提供插件中间件、插件后台进程、记忆、持久工作区、任务级模型配置和产品助手会话。
-  用到它们的 Plugin 会被拒绝，写法、时机和报错见
-  [Extension 开发指南](extension-development.md#社区版不提供的扩展面)。
 - Git URL 不得携带 userinfo 凭据、query token 或 fragment；私有仓库应使用
   SSH agent、Git credential helper 或宿主机已有的安全凭据机制。
 - 卸载只移除目标启用状态，不删除 Plugin 配置、数据和当前进程仍在使用的 checkout。
@@ -396,7 +393,7 @@ Script Library 在 Task 创建时冻结 owner、Plugin revision、entrypoint 和
 
 ## 管理规则
 
-安装、更新、回退、启用、停用、卸载和配置在桌面版界面的插件页完成；从源码运行时没有界面，用本机接口完成，见根目录 [README](../README.md#从源码运行时安装插件)。所有写操作都不得在当前进程中加载、卸载或
+安装、更新、回退、启用、停用、卸载和配置可在桌面版插件页完成，从源码运行时也可通过本地接口完成，见根目录 [README](../README.md#从源码运行时安装插件)。所有写操作都不得在当前进程中加载、卸载或
 替换 Plugin，重启后才生效。写操作默认只接受本机回环连接。
 
 旧版 `AI_COMPANY_*` 环境变量仍作为兼容别名读取；新旧名称同时存在时，

@@ -1,8 +1,6 @@
 # DeterminFlow Desktop
 
-本目录只包含把 Python 后端打包成桌面版可用程序的部分。官方桌面安装包由非公开的流程构建，
-用本仓库不能构建出来。从 v2 起，桌面外壳的源码不在本仓库里；v1.x 的外壳源码仍在 Git 历史中。
-界面的源码不公开，只随 Windows x64 和 Apple 芯片 Mac 的官方安装包提供。需要安装包请到
+本目录包含将 Python 后端打包为桌面运行时的脚本与配置。完整桌面安装包请到
 [GitHub Releases](https://github.com/alikon-art/DeterminFlow/releases/latest) 下载。
 
 从源码直接运行后端不需要这里的内容，见仓库根目录的 [README](../README.md#从源码运行)。

@@ -3,8 +3,7 @@
 [PRODUCT.md](PRODUCT.md) defines purpose and personality. This file covers what plugin authors need so that
 their pages and settings fit the DeterminFlow interface.
 
-The interface itself ships only with the official desktop installers. Its source is not public and is not part
-of this repository. Plugins extend it through the declarations below and cannot add compiled interface modules.
+Plugins extend the interface through the declarations below.
 
 ## Choose the lightest surface
 

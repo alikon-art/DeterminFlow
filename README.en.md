@@ -9,7 +9,7 @@
 
 <p><strong>Deterministic workflows for probabilistic AI.</strong></p>
 
-<p>An agent framework that is free for personal use: build, validate, recover, and reliably rerun complex AI workflows.</p>
+<p>Build, validate, recover, and reliably rerun complex AI workflows.</p>
 
 <p>
   <a href="https://github.com/alikon-art/DeterminFlow/releases"><img src="https://img.shields.io/github/v/release/alikon-art/DeterminFlow?display_name=tag&sort=semver" alt="Release"></a>
@@ -24,7 +24,6 @@
   <a href="#features"><u>Features</u></a> ·
   <a href="#quick-start"><u>Quick start</u></a> ·
   <a href="#plugins"><u>Plugins</u></a> ·
-  <a href="#upgrade-from-v1"><u>Upgrade from v1</u></a> ·
   <a href="#community"><u>Community</u></a>
 </p>
 
@@ -40,22 +39,15 @@
 
 <p align="center"><sub>A real chapter-production workflow: direction, context, specialist writers, synthesis, validation, rendering, and persistence.</sub></p>
 
-DeterminFlow Community Edition is an agent framework that is free for personal use. It turns LLM
-calls, scripts, external API calls, database operations, and human approvals into versioned, validated,
-retryable, recoverable, and auditable workflows that run on your own computer.
+DeterminFlow is an AI workflow and agent framework. It turns LLM calls, scripts, external API calls,
+database operations, and human approvals into versioned, validated, retryable, recoverable, and auditable
+workflows that run on your own computer.
 
 Each Agent owns one clearly bounded node: it receives only the context and tools needed for that
 step and returns a verifiable result. DeterminFlow owns control flow, data flow, retries, and recovery.
 
 > DeterminFlow has already been validated in the real AI novel production pipeline behind
 > [NovelBuilt](https://novelbuilt.com/).
-
-> [!IMPORTANT]
-> Personal use and internal use within a company are free. The Community Edition does not provide API
-> integration, and server deployment is neither provided nor supported. To use DeterminFlow as the
-> engine of a product (built into a product or service you offer to others), either do your own
-> development on top of it and obtain a commercial license, or purchase a commercial license.
-> See [LICENSING.md](LICENSING.md).
 
 <a id="why-determinflow"></a>
 
@@ -190,7 +182,7 @@ Common use cases include:
 Official plugins live in
 [`DeterminFlow-Plugins`](https://github.com/alikon-art/DeterminFlow-Plugins). The
 [`bishu-novel`](https://github.com/alikon-art/DeterminFlow-Plugins/tree/main/plugins/bishu-novel)
-package is a source-available AI novel Workflow case drawn from NovelBuilt's production pipeline. Its
+package is a public AI novel Workflow case drawn from NovelBuilt's production pipeline. Its
 current public release contains:
 
 | Production Workflows | Orchestration nodes | Agent / Prompt pairs | Reusable script modules |
@@ -259,28 +251,21 @@ interface; Python, Node.js, and Git are not required.
 | Windows x64 | `DeterminFlow_<version>_x64-setup.exe` | `DeterminFlow_<version>_x64-full-setup.exe` |
 | macOS Apple Silicon (M-series) | `DeterminFlow_<version>_aarch64.dmg` | `DeterminFlow_<version>_aarch64-full.dmg` |
 
-v2 installers are available for these two platforms only. Core bundles no plugins. Full includes
-`bishu-novel`, `public-api`, and `cli-agents`. Use the first-run guide to configure your own model API or
-try the public model service.
-
-The v2 interface ships only with these two official installers. Its source code is not public; see
-[INTERFACE-TERMS.md](INTERFACE-TERMS.md#english) for its terms of use. The official installers are built by a
-non-public process and cannot be built from the source in this repository. From v2 onward the source of the
-desktop shell is not in this repository either; the v1.x shell source remains in the Git history.
+Core bundles no plugins. Full includes `bishu-novel`, `public-api`, and `cli-agents`. Use the first-run guide
+to configure your own model API or try the public model service.
 
 The macOS app is ad-hoc signed and has not been notarized by Apple. Drag it into Applications.
 If macOS blocks opening it, use **System Settings → Privacy & Security → Open Anyway** and confirm.
 macOS updates currently require downloading and installing the new package manually.
 
-Read [Upgrade from v1](#upgrade-from-v1) before upgrading from v1. When you upgrade from one v2 version to
-another, the installer does not modify the data directory, which holds your user data, model configuration,
-and installed plugins. **Full does not overwrite existing plugins.** Check for plugin updates in the app and
-restart after updating. Official plugins support signed HTTPS downloads, with Git as a fallback.
+Upgrade installers preserve your user data, model configuration, and installed plugins. **Full does not
+overwrite existing plugins.** Check for plugin updates in the app and restart after updating. Official plugins
+support signed HTTPS downloads, with Git as a fallback.
 
 ### Run from source
 
-Running from source starts only the local API and has **no interface**. It is meant for people who want to
-read or modify Core, or develop Plugins. For everyday use, install the desktop app.
+For everyday use, install the desktop app. To read or modify Core or develop Plugins, start the local backend
+service directly from source.
 
 DeterminFlow requires Python 3.11 or later, and the SQLite bundled with that Python must meet one of the
 following conditions. Otherwise DeterminFlow refuses to open its database:
@@ -342,20 +327,14 @@ key through `${DEEPSEEK_API_KEY}`. The service also starts without a provider, b
 }
 ```
 
-By default the service listens only on this computer, at `127.0.0.1:8020`. The backend API is
-only for the interface shipped with the installers and for local plugins. It is not a stable contract for
-external integration: no integration documentation is provided, and compatibility between versions is not
-guaranteed.
-
-New configuration uses the `DETERMINFLOW_*` prefix. Existing `AI_COMPANY_*` environment variables
-and the `ai_company.extensions` entry-point group remain supported as compatibility aliases; the new
-name wins when both are set. v2 supports only the single-process executor, turns session checkpoints on by
-default, and stores data only in a local SQLite database.
+By default the service listens on `127.0.0.1:8020`. New configuration uses the `DETERMINFLOW_*` prefix.
+Existing `AI_COMPANY_*` environment variables and the `ai_company.extensions` entry-point group remain
+supported as compatibility aliases; the new name wins when both are set.
 
 #### Install plugins when running from source
 
-Without the interface, install and enable plugins through the local API. This example uses `cli-agents`; start
-the service first:
+When running from source, install and enable plugins through the local API. This example uses `cli-agents`;
+start the service first:
 
 ```bash
 curl -X POST http://127.0.0.1:8020/api/plugins/install \
@@ -372,43 +351,6 @@ curl -X PUT http://127.0.0.1:8020/api/plugins/cli-agents/enabled \
 - To install a third-party plugin, also add `"acknowledge_risk": true` to the request to state that you
   understand the risk.
 
-<a id="upgrade-from-v1"></a>
-
-## Upgrade from v1
-
-> [!WARNING]
-> Upgrading from v1 to v2 may break your existing workspace. We recommend backing up first, fully
-> uninstalling v1, and then installing v2. We do not provide compatibility handling for v1 data.
-
-v1.x is no longer maintained: there will be no new v1.x releases and no further fixes, including security
-fixes. To get fixes, upgrade to v2. v1.1.1 and earlier remain available under AGPL-3.0-only, and the published
-installers, tags, and signatures stay unchanged.
-
-v2 uses a new data directory, does not read v1 data, and starts from an empty state. The v1 desktop data is
-stored in:
-
-- Windows: `%LOCALAPPDATA%\io.determinflow.desktop`
-- macOS: `~/Library/Application Support/io.determinflow.desktop`
-
-When running from source, clone v2 into a new directory and do not reuse the `data/`, `config/`, or `.env`
-from v1. The v1 `.env` selects the multi-process executor by default, which conflicts with the checkpoints
-that v2 turns on by default, so startup is refused.
-
-Changes in v2 compared with v1:
-
-| Item | v2 |
-|---|---|
-| License | Changed to the Sustainable Use License 1.0; v1.1.1 and earlier remain under AGPL-3.0-only |
-| Interface | Source no longer public; ships only with the desktop installers for Windows x64 and Apple silicon Macs |
-| Ways to start | Docker startup is no longer available; server deployment is neither provided nor supported |
-| Listening address | Listens only on this computer by default |
-| Executor | Single process only; the multiple executors from v1 are no longer available |
-| Session checkpoints | On by default; a turn that is interrupted partway can continue from its checkpoint |
-| Database | SQLite only; for the required version, see [Run from source](#run-from-source) |
-| CLI providers | New, see [CLI providers](#cli-providers) above |
-| Removed features | Plugin middleware, plugin background processes, memory, persistent workspaces, task-level model configuration, and product assistant sessions |
-| Plugins | Routes, tools, model providers, pages, and session runtimes still work; plugins that use a feature in the previous row cannot be used on v2 |
-
 ## Documentation
 
 The documents are mainly in Chinese.
@@ -416,7 +358,6 @@ The documents are mainly in Chinese.
 - [Documentation index](docs/README.md)
 - [Resource marketplace and Skill installation and updates](docs/resource-marketplace.md)
 - [Shared account profile](docs/core-account-profile.md)
-- [Community Edition updates](docs/community-updates.md)
 - [Architecture](docs/architecture.md)
 - [Plugin Package specification](docs/plugin-packages.md)
 - [Extension development guide](docs/extension-development.md)
@@ -436,14 +377,13 @@ process. Run the tests inside a Git repository: get the source with `git clone`.
 
 ## Community and collaboration
 
-We are not accepting external code contributions at the moment, only issue reports. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for issue reporting and contribution guidelines.
 
 | If you want to... | Start here |
 |---|---|
 | Report a bug or suggest a feature | [GitHub Issues](https://github.com/alikon-art/DeterminFlow/issues) |
 | Discuss usage, Workflows, and Plugin development | Join the QQ or WeChat group below |
-| Obtain a commercial license (build DeterminFlow into a product or service you offer to others) | [alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation) |
+| Commercial licensing and business inquiries | [alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation) |
 | Request custom Workflow or Plugin development | WeChat `Reactive404` · [Email](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation) |
 
 ### Join the group chat
@@ -497,15 +437,7 @@ suggestions.
 
 ## License
 
-The DeterminFlow source code is publicly available. Starting with v2.0.0 it is licensed under the
-[Sustainable Use License 1.0](LICENSE): personal use and internal use within a company are free; building
-it into a product or service you offer to others requires a commercial license. Contact
-[alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation).
-v1.1.1 and earlier remain available under AGPL-3.0-only and are no longer maintained; see
-[Upgrade from v1](#upgrade-from-v1).
-
-See [LICENSING.md](LICENSING.md) for which uses are free and which need a license, and
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components.
+DeterminFlow is licensed under the [Sustainable Use License 1.0](LICENSE). See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 

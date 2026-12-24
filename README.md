@@ -9,7 +9,7 @@
 
 <p><strong>让不确定的模型，运行在确定的流程里。</strong></p>
 
-<p>免费给个人使用的 agent 框架：把复杂 AI 流程快速开发、验证、恢复，并反复稳定运行。</p>
+<p>把复杂 AI 流程快速开发、验证、恢复，并反复稳定运行。</p>
 
 <p>
   <a href="https://github.com/alikon-art/DeterminFlow/releases"><img src="https://img.shields.io/github/v/release/alikon-art/DeterminFlow?display_name=tag&sort=semver" alt="Release"></a>
@@ -24,7 +24,6 @@
   <a href="#features"><u>主要能力</u></a> ·
   <a href="#quick-start"><u>快速开始</u></a> ·
   <a href="#plugins"><u>插件</u></a> ·
-  <a href="#upgrade-from-v1"><u>从 v1 升级</u></a> ·
   <a href="#community"><u>社区与合作</u></a>
 </p>
 
@@ -40,7 +39,7 @@
 
 <p align="center"><sub>真实正文生产流程：导演、上下文、专业写手、整合、校验、渲染与落库。</sub></p>
 
-DeterminFlow 社区版是免费给个人使用的 agent 框架。它把 LLM、脚本、外部 API 调用、数据库操作
+DeterminFlow 是一个面向复杂 AI 流程的 Agent 与工作流框架。它把 LLM、脚本、外部 API 调用、数据库操作
 和人工审批组织成有版本、可校验、可重试、可恢复、可审计的工作流，在你自己的电脑上运行。
 
 每个 Agent 只负责一个边界清楚的节点：读取这一步需要的上下文，使用被授权的工具，
@@ -48,11 +47,6 @@ DeterminFlow 社区版是免费给个人使用的 agent 框架。它把 LLM、�
 
 > DeterminFlow 已经在 [笔枢写作](https://bishuxiezuo.cn/) 的真实 AI 小说生产链路中
 > 完成生产验证。
-
-> [!IMPORTANT]
-> 个人使用和公司内部自用免费。社区版不提供 API 集成能力，也不提供、不支持服务器部署形态。
-> 把 DeterminFlow 当作产品的运行引擎（做进对外的产品或服务），需要自己二次开发并取得商业授权，
-> 或者购买商业授权。详见 [LICENSING.md](LICENSING.md)。
 
 <a id="why-determinflow"></a>
 
@@ -183,7 +177,7 @@ DeterminFlow 解决流程怎么执行，Plugin 则把它和运行所需的能力
 官方插件统一发布在
 [`DeterminFlow-Plugins`](https://github.com/alikon-art/DeterminFlow-Plugins)。其中
 [`bishu-novel`](https://github.com/alikon-art/DeterminFlow-Plugins/tree/main/plugins/bishu-novel)
-是从笔枢写作真实生产链路整理出的、源码公开的 AI 小说 Workflow 案例。当前公开版包含：
+是从笔枢写作真实生产链路整理出的公开 AI 小说 Workflow 案例。当前公开版包含：
 
 | 生产 Workflow | 编排节点 | Agent / Prompt 组合 | 可复用脚本模块 |
 |---:|---:|---:|---:|
@@ -241,24 +235,18 @@ Core 不加载公益模型服务逻辑。
 | Windows x64 | `DeterminFlow_<版本号>_x64-setup.exe` | `DeterminFlow_<版本号>_x64-full-setup.exe` |
 | macOS Apple Silicon（M 系列芯片） | `DeterminFlow_<版本号>_aarch64.dmg` | `DeterminFlow_<版本号>_aarch64-full.dmg` |
 
-v2 只提供以上两种平台的安装包。Core 不捆绑插件；Full 预装 `bishu-novel`、`public-api` 和 `cli-agents`。
+Core 不捆绑插件；Full 预装 `bishu-novel`、`public-api` 和 `cli-agents`。
 首次启动按引导配置自有模型 API，或选择公益模型体验。
-
-v2 的界面只随这两种官方安装包提供，源码不公开，使用条款见 [INTERFACE-TERMS.md](INTERFACE-TERMS.md)。
-官方安装包由非公开的流程构建，用本仓库的源码不能构建出来。从 v2 起，桌面外壳的源码也不在本仓库里；
-v1.x 的外壳源码仍在 Git 历史中。
 
 macOS 包采用 ad-hoc 签名，尚未经过 Apple 公证。将应用拖入“应用程序”后，若系统阻止打开，
 在“系统设置 → 隐私与安全性”中选择“仍要打开”，再确认。macOS 当前通过下载安装包手动更新。
 
-从 v1 升级前请先看[从 v1 升级](#upgrade-from-v1)。v2 各版本之间升级时，安装包不改动数据目录，
-用户数据、模型配置和已安装插件都在里面。
-**已有插件不会被 Full 快照覆盖**；请到插件页检查更新，更新后重启应用。官方插件支持签名 HTTPS 加速下载，
-Git 是回退途径。
+升级安装包保留用户数据、模型配置和已安装插件。**已有插件不会被 Full 快照覆盖**；请到插件页检查更新，
+更新后重启应用。官方插件支持签名 HTTPS 加速下载，Git 是回退途径。
 
 ### 从源码运行
 
-从源码运行只启动本机接口，**没有界面**，适合想阅读、修改 Core 或开发 Plugin 的人。日常使用请装桌面版。
+日常使用推荐安装桌面版；阅读、修改 Core 或开发 Plugin 可直接从源码启动本地后端服务。
 
 DeterminFlow 要求 Python 3.11 及以上，并且 Python 自带的 SQLite 满足下面任一条件，否则拒绝打开数据库：
 
@@ -315,16 +303,12 @@ Copy-Item config\models_config.example.json config\models_config.json
 }
 ```
 
-服务默认只监听本机的 `127.0.0.1:8020`。后端接口只供随安装包提供的界面和本机插件使用，
-不作为对外集成的稳定契约；不提供集成文档，也不保证版本之间兼容。
-
-新配置统一使用 `DETERMINFLOW_*` 前缀；已有的 `AI_COMPANY_*` 环境变量和
+服务默认监听 `127.0.0.1:8020`。新配置统一使用 `DETERMINFLOW_*` 前缀；已有的 `AI_COMPANY_*` 环境变量和
 `ai_company.extensions` Entry Point 继续作为兼容别名使用，新旧配置同时存在时以新名称为准。
-v2 只支持单进程执行器，会话检查点默认打开，数据只保存在本机的 SQLite 中。
 
 #### 从源码运行时安装插件
 
-没有界面时，用本机接口安装和启用插件。下面以 `cli-agents` 为例，服务要先启动：
+可通过本地接口安装和启用插件。下面以 `cli-agents` 为例（需先启动服务）：
 
 ```bash
 curl -X POST http://127.0.0.1:8020/api/plugins/install \
@@ -339,46 +323,11 @@ curl -X PUT http://127.0.0.1:8020/api/plugins/cli-agents/enabled \
 - 两步都做完后重启服务才生效。插件的 Python 依赖在重启时安装，需要联网。
 - 安装第三方插件时，请求里还要加 `"acknowledge_risk": true`，表示你已了解风险。
 
-<a id="upgrade-from-v1"></a>
-
-## 从 v1 升级
-
-> [!WARNING]
-> 从 v1 升级到 v2 可能破坏原有工作区。建议先备份，再完整卸载 v1，然后重新安装 v2。
-> 我们不提供 v1 数据的兼容处理。
-
-v1.x 不再维护：不再发布新版本，也不再修复其中的问题，包括安全问题。需要修复请升级到 v2。
-v1.1.1 及以前的版本仍按 AGPL-3.0-only 提供，已发布的安装包、标签和签名保持不变。
-
-v2 使用新的数据目录，不读取 v1 的数据，会从空白状态开始。桌面版 v1 的数据在：
-
-- Windows：`%LOCALAPPDATA%\io.determinflow.desktop`
-- macOS：`~/Library/Application Support/io.determinflow.desktop`
-
-从源码运行时，请把 v2 克隆到新目录，不要沿用 v1 的 `data/`、`config/` 和 `.env`。v1 的 `.env` 默认写着
-多进程执行器，与 v2 默认打开的检查点冲突，启动时会被拒绝。
-
-v2 相对 v1 的变化：
-
-| 项目 | v2 |
-|---|---|
-| 许可证 | 改为 Sustainable Use License 1.0；v1.1.1 及以前的版本仍按 AGPL-3.0-only |
-| 界面 | 源码不再公开，只随 Windows x64 和 Apple 芯片 Mac 的桌面安装包提供 |
-| 启动方式 | 不再提供 Docker 启动方式，不提供、不支持服务器部署形态 |
-| 监听地址 | 默认只监听本机 |
-| 执行器 | 只支持单进程，v1 的多执行器不再提供 |
-| 会话检查点 | 默认打开，一轮中途中断后可以从断点继续 |
-| 数据库 | 只用 SQLite，版本要求见[从源码运行](#从源码运行) |
-| CLI 供应商 | 新增，见上文 [CLI 供应商](#cli-供应商) |
-| 去掉的功能 | 插件中间件、插件后台进程、记忆、持久工作区、任务级模型配置、产品助手会话 |
-| 插件 | 路由、工具、模型供应商、页面、会话运行时仍然可用；用到上一行功能的插件不能在 v2 上使用 |
-
 ## 文档
 
 - [文档索引](docs/README.md)
 - [资源广场与 Skill 安装、更新](docs/resource-marketplace.md)
 - [统一账户资料](docs/core-account-profile.md)
-- [社区版更新](docs/community-updates.md)
 - [架构说明](docs/architecture.md)
 - [Plugin Package 规范](docs/plugin-packages.md)
 - [Extension 开发指南](docs/extension-development.md)
@@ -397,13 +346,13 @@ uv pip install -r requirements-dev.lock
 
 ## 社区与合作
 
-目前暂不接受外部代码贡献，只收问题反馈，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+问题反馈与贡献说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 | 如果你想…… | 可以从这里开始 |
 |---|---|
 | 报告问题或提出建议 | [GitHub Issues](https://github.com/alikon-art/DeterminFlow/issues) |
 | 交流使用经验，讨论 Workflow 和 Plugin 开发 | QQ 群或微信群（下方扫码） |
-| 取得商业授权（把 DeterminFlow 做进对外的产品或服务） | [alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation) |
+| 商业授权与企业合作 | [alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation) |
 | 定制 Workflow 或 Plugin | 微信 `Reactive404` · [邮箱](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation) |
 
 ### 加入群聊
@@ -456,13 +405,7 @@ uv pip install -r requirements-dev.lock
 
 ## License
 
-DeterminFlow 源码公开。从 v2.0.0 起使用 [Sustainable Use License 1.0](LICENSE)：个人使用和公司内部自用免费；
-做进对外的产品或服务需要商业授权，请联系
-[alikon.art@qq.com](mailto:alikon.art@qq.com?subject=DeterminFlow%20cooperation)。
-v1.1.1 及以前的版本仍按 AGPL-3.0-only 提供，不再维护，见[从 v1 升级](#upgrade-from-v1)。
-
-哪些用法免费、哪些需要授权，见 [LICENSING.md](LICENSING.md)。第三方组件见
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+DeterminFlow 采用 [Sustainable Use License 1.0](LICENSE)，详见 [LICENSING.md](LICENSING.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
