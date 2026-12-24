@@ -6,7 +6,6 @@ import json
 from urllib.parse import quote
 
 from src.agent.definition import get_agent_definition, list_agent_types
-from src.workspace.tools import filter_workspace_tools
 
 READ_TOOLS = {
     "prompt": "get_system_prompt",
@@ -34,13 +33,16 @@ def session_tool_names(session, session_manager) -> set[str]:
     assembler = getattr(session_manager, "_tool_assembler", None)
     if assembler is None:
         return set()
+    from src.agent.session_scope import is_interactive_delegated_sub
     tools = assembler.build(
         session.agent_type,
+        session_type="sub" if getattr(session, "session_type", "main") == "sub" else "main",
+        interactive_sub=is_interactive_delegated_sub(session),
         agent_definition=get_agent_definition(session.agent_type),
         workspace_path=getattr(session, "workspace_path", "") or "",
         is_workflow_node=bool(getattr(session, "workflow_id", None)),
     )
-    return {tool.name for tool in filter_workspace_tools(tools, session.agent_type)}
+    return {tool.name for tool in tools}
 
 
 def _item(kind: str, resource_id: str, name: str, *, arguments: dict[str, str],

@@ -57,7 +57,7 @@ class AgentDefinition:
     每个 Agent 类型通过此结构描述身份、工具权限和行为配置。
 
     Attributes:
-        agent_type: 唯一标识符（如 "default", "researcher", "reviewer"）
+        agent_type: 唯一标识符（如 "main", "subagent"）
         description: 描述何时使用此 Agent（暴露给主 Agent 决策）
         tools: 允许的工具名列表
             - None: 仅通信工具（send_message）
@@ -114,6 +114,8 @@ ALL_AGENT_DISALLOWED_TOOLS: set[str] = {
     "check_sub_progress",       # Sub Agent 不应查看其他子会话
     "get_session_messages",     # 会话引用不扩大 Sub Agent 的历史访问范围
     "delete_session",           # Sub Agent 不应删除会话
+    "start_session",            # Sub Agent 不应发起独立主会话
+    "stop_session",             # Sub Agent 不应停止其他会话
 }
 
 
@@ -134,17 +136,26 @@ def get_agent_definition(agent_type: str) -> AgentDefinition | None:
     if not _agent_config_manager:
         logger.error("Agent 配置管理器未初始化")
         return None
-
+    
     config = _agent_config_manager.get_agent_config(agent_type)
-    if config:
-        return _config_to_definition(agent_type, config)
-
-    return None
+    if config is None and agent_type in ("default", "subagent"):
+        agent_type = "subagent" if agent_type == "default" else "default"
+        config = _agent_config_manager.get_agent_config(agent_type)
+    return _config_to_definition(agent_type, config) if config is not None else None
 
 
 def get_default_agent_definition() -> AgentDefinition | None:
     """获取默认 Agent 定义"""
-    return get_agent_definition("default")
+    return get_agent_definition("subagent")
+
+
+def unknown_agent_type_error(agent_type: str | None, *, sub_session: bool = False) -> str | None:
+    """Validate an explicit new request without applying the runtime fallback."""
+    if isinstance(agent_type, str) and get_agent_definition(agent_type) is not None:
+        return None
+    available = (list_available_sub_session_types() if sub_session
+                 else [definition.agent_type for definition in list_agent_definitions()])
+    return f"未知智能体类型: {agent_type!r}。可用类型: {', '.join(sorted(available)) or '无'}"
 
 
 def _config_to_definition(agent_type: str, config: dict) -> AgentDefinition:
@@ -178,7 +189,7 @@ def list_agent_definitions() -> list[AgentDefinition]:
     result = []
     for agent_type, config in _agent_config_manager.get_all_agents().items():
         result.append(_config_to_definition(agent_type, config))
-
+    
     return result
 
 
@@ -204,9 +215,11 @@ def list_agent_types() -> list[dict]:
         "include_rules": True, "available_for_sub_session": True,
     }
 
+    owners = _agent_config_manager.agent_owners()
     result = []
     for agent_type, cfg in _agent_config_manager.get_all_agents().items():
-        entry: dict = {"agent_type": agent_type}
+        # Plugin that provides this agent; None for built-in and user-created agents.
+        entry: dict = {"agent_type": agent_type, "resource_owner": owners.get(agent_type)}
         for key in _FIELDS:
             if key in cfg:
                 entry[key] = cfg[key]
@@ -218,9 +231,9 @@ def list_agent_types() -> list[dict]:
 
 def list_available_sub_session_types() -> list[str]:
     """列出所有可被创建为子会话的 Agent 类型标识符。
-
+    
     Returns:
-        可用的 agent_type 列表（如 ["default", "researcher", "coder"]）
+        可用的 agent_type 列表（如 ["subagent"]）
     """
     all_definitions = list_agent_definitions()
     return [d.agent_type for d in all_definitions if d.available_for_sub_session]

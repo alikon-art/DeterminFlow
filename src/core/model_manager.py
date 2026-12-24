@@ -9,8 +9,10 @@ import os
 import re
 from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 from typing import Optional, Dict, List, Any
 
+from src.cli_agent.launch import normalize_cli_path
 from src.environment import get_determinflow_env
 from src.core.provider_adapters import (
     build_provider_request,
@@ -18,15 +20,24 @@ from src.core.provider_adapters import (
     get_client_base_url,
     get_model_param_schema,
     get_provider_adapter,
+    get_reasoning_control,
     normalize_provider_type,
 )
-from src.core.provider_errors import normalize_provider_error_messages
+from src.core.provider_errors import normalize_provider_error_messages, normalize_upstream_error_messages
+from src.resources.config_paths import resource_config_dir
+from src.session_runtime.model_resolution import (
+    CLI_PROVIDER_TYPE,
+    ModelRuntimeConfigurationError,
+    validate_cli_name,
+    validate_model_runtime_override,
+    validate_provider_runtime_config,
+)
 
 logger = logging.getLogger(__name__)
 
 # 默认最大上下文 token 数，当模型/供应商未配置 maxContextTokens 时使用。
 # 与新增 Provider 和设置页的默认值保持一致。
-DEFAULT_MAX_CONTEXT_TOKENS = 128000
+DEFAULT_MAX_CONTEXT_TOKENS = 256000
 _ENV_API_KEY_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -94,6 +105,39 @@ PROVIDER_SCHEMAS = {
             }
         }
     },
+    "glm": {
+        "provider_type": "glm",
+        "display_name": "GLM / Z.AI",
+        "default_base_url": "https://api.z.ai/api/paas/v4",
+        "hyperparams": {
+            "max_completion_tokens": {
+                "type": "number", "min": 1, "max": 131072,
+                "default": 32768, "label": "最大输出Token",
+            }
+        },
+    },
+    "minimax": {
+        "provider_type": "minimax",
+        "display_name": "MiniMax",
+        "default_base_url": "https://api.minimax.io/v1",
+        "hyperparams": {
+            "max_completion_tokens": {
+                "type": "number", "min": 1, "max": 131072,
+                "default": 32768, "label": "最大输出Token",
+            }
+        },
+    },
+    "kimi": {
+        "provider_type": "kimi",
+        "display_name": "Kimi / Moonshot",
+        "default_base_url": "https://api.moonshot.ai/v1",
+        "hyperparams": {
+            "max_completion_tokens": {
+                "type": "number", "min": 1, "max": 131072,
+                "default": 32768, "label": "最大输出Token",
+            }
+        },
+    },
     "openai": {
         "provider_type": "openai",
         "display_name": "OpenAI",
@@ -121,6 +165,13 @@ PROVIDER_SCHEMAS = {
                 "label": "最大输出Token"
             }
         }
+    },
+    "cli_agent": {
+        "provider_type": "cli_agent",
+        "display_name": "CLI Agent（本机订阅）",
+        "default_base_url": "",
+        "credential": "none",
+        "hyperparams": {}
     },
     "openai_compatible": {
         "provider_type": "openai_compatible",
@@ -171,6 +222,7 @@ class ModelManager:
 
     def __init__(self, config_path: str = _DEFAULT_CONFIG_PATH):
         self.config_path = Path(config_path)
+        self._provider_update_lock = Lock()
         self._agents_config_cache: dict[str, Any] = {
             "mtime": None,
             "model": None,
@@ -320,13 +372,13 @@ class ModelManager:
         self.save()
         return self.config
 
-    def save(self):
+    def save(self, *, config: Dict | None = None):
         """保存配置到 JSON 文件（原子写入：tmp + os.replace）"""
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.config_path.with_suffix('.json.tmp')
         try:
             with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=2, ensure_ascii=False)
+                json.dump(self.config if config is None else config, f, indent=2, ensure_ascii=False)
             os.replace(str(tmp_path), str(self.config_path))
         except (IOError, OSError) as e:
             logger.error(f"保存模型配置失败: {self.config_path} | {e}")
@@ -367,12 +419,12 @@ class ModelManager:
         "name", "display_name", "base_url", "api_key", "models", "models_config",
         "maxContextTokens", "provider_type",
         "hyperparameter_values", "managed_by", "error_messages",
+        "upstream_error_messages",
+        "cli", "cli_path",
     })
 
     def update_provider(self, provider_id: str, updates: Dict):
         """更新供应商配置（仅允许白名单字段）"""
-        if provider_id not in self.config["providers"]:
-            raise ValueError(f"Provider {provider_id} not found")
         filtered = {k: v for k, v in updates.items() if k in self._PROVIDER_UPDATE_KEYS}
         if "provider_type" in filtered:
             filtered["provider_type"] = self._require_provider_type(
@@ -388,32 +440,67 @@ class ModelManager:
             filtered["error_messages"] = normalize_provider_error_messages(
                 filtered["error_messages"]
             )
+        if "upstream_error_messages" in filtered:
+            filtered["upstream_error_messages"] = normalize_upstream_error_messages(
+                filtered["upstream_error_messages"]
+            )
         ignored = set(updates) - self._PROVIDER_UPDATE_KEYS
         if ignored:
             logger.warning(f"update_provider 忽略非白名单字段: {ignored} | provider={provider_id}")
-        self.config["providers"][provider_id].update(filtered)
-        self.save()
+        with self._provider_update_lock:
+            if provider_id not in self.config["providers"]:
+                raise ValueError(f"Provider {provider_id} not found")
+            candidate = deepcopy(self.config)
+            provider = candidate["providers"][provider_id]
+            if (
+                "cli" in filtered
+                and self._infer_provider_type(provider_id, provider) == CLI_PROVIDER_TYPE
+                and not validate_cli_name(filtered["cli"])
+            ):
+                raise ValueError("CLI 供应商的 cli 不能为空")
+            provider.update(filtered)
+            provider_type = self._infer_provider_type(provider_id, provider)
+            if "cli_path" in filtered:
+                path = normalize_cli_path(filtered["cli_path"])
+                if path and provider_type != CLI_PROVIDER_TYPE:
+                    raise ValueError("仅 CLI 供应商可配置 cli_path")
+                if path:
+                    provider["cli_path"] = path
+                else:
+                    provider.pop("cli_path", None)
+            validate_provider_runtime_config(provider_type, provider)
+            self.save(config=candidate)
+            self.config = candidate
 
     def add_provider(self, provider_id: str, config: Dict):
         """添加新供应商"""
-        if provider_id in self.config["providers"]:
-            raise ValueError(f"Provider {provider_id} already exists")
-        config = dict(config)
-        if "base_url" in config:
-            config["base_url"] = normalize_base_url(config["base_url"])
-        requested_type = config.get("provider_type")
-        if requested_type is not None:
-            config["provider_type"] = self._require_provider_type(requested_type)
-        else:
-            config["provider_type"] = self._infer_provider_type(provider_id, config)
-        if "managed_by" in config:
-            config["managed_by"] = self._require_managed_by(config["managed_by"])
-        if "error_messages" in config:
-            config["error_messages"] = normalize_provider_error_messages(
-                config["error_messages"]
-            )
-        self.config["providers"][provider_id] = config
-        self.save()
+        with self._provider_update_lock:
+            providers = self.config["providers"]
+            folded_id = provider_id.casefold()
+            if any(existing.casefold() == folded_id for existing in providers):
+                raise ValueError(f"Provider {provider_id} already exists")
+            config = dict(config)
+            if "base_url" in config:
+                config["base_url"] = normalize_base_url(config["base_url"])
+            requested_type = config.get("provider_type")
+            if requested_type is not None:
+                config["provider_type"] = self._require_provider_type(requested_type)
+            else:
+                config["provider_type"] = self._infer_provider_type(provider_id, config)
+            validate_provider_runtime_config(config["provider_type"], config)
+            if "managed_by" in config:
+                config["managed_by"] = self._require_managed_by(config["managed_by"])
+            if "error_messages" in config:
+                config["error_messages"] = normalize_provider_error_messages(
+                    config["error_messages"]
+                )
+            if "upstream_error_messages" in config:
+                config["upstream_error_messages"] = normalize_upstream_error_messages(
+                    config["upstream_error_messages"]
+                )
+            candidate = {**self.config, "providers": {**providers, provider_id: config}}
+            self.save(config=candidate)
+            self.config = candidate
 
     @staticmethod
     def _require_provider_type(provider_type: Any) -> str:
@@ -450,9 +537,27 @@ class ModelManager:
         """返回所有模型标识 provider_id:model_name"""
         models = []
         for pid, pconfig in self.config.get("providers", {}).items():
+            if not isinstance(pconfig, dict):
+                continue
+            provider_type = self._infer_provider_type(pid, pconfig)
             for model in pconfig.get("models", []):
+                try:
+                    validate_model_runtime_override(provider_type, self._model_config_entry(pconfig, model))
+                    if provider_type == CLI_PROVIDER_TYPE:
+                        validate_cli_name(pconfig.get("cli"))
+                except ModelRuntimeConfigurationError:
+                    continue
                 models.append(f"{pid}:{model}")
         return models
+
+    def get_native_models(self) -> List[str]:
+        """返回可作为原生模型客户端的模型标识，排除 cli_agent Provider。"""
+        providers = self.config.get("providers", {})
+        cli_providers = {
+            pid for pid, provider in providers.items()
+            if isinstance(provider, dict) and self._infer_provider_type(pid, provider) == CLI_PROVIDER_TYPE
+        }
+        return [model for model in self.get_all_models() if model.split(":", 1)[0] not in cli_providers]
 
     def get_models_for_provider(self, provider_id: str) -> List[str]:
         """返回指定供应商的模型列表"""
@@ -463,17 +568,8 @@ class ModelManager:
 
     def get_default_model(self) -> str | None:
         """返回默认模型标识（从 agents_config.json 的 main agent 定义读取，带 mtime 缓存）"""
-        agents_config_path = (
-            Path(
-                get_determinflow_env(
-                    "CONFIG_DIR",
-                    str(_PROJECT_ROOT / "config"),
-                )
-            )
-            .expanduser()
-            .resolve()
-            / "agents_config.json"
-        )
+        config_dir = Path(get_determinflow_env("CONFIG_DIR", str(_PROJECT_ROOT / "config"))).expanduser().resolve()
+        agents_config_path = resource_config_dir(config_dir) / "agents_config.json"
         try:
             if agents_config_path.exists():
                 st = agents_config_path.stat()
@@ -484,13 +580,13 @@ class ModelManager:
                     self._agents_config_cache["mtime"] = st.st_mtime
                     self._agents_config_cache["model"] = main_agent.get("model")
                 cached = self._agents_config_cache["model"]
-                if cached and cached in self.get_all_models():
+                if cached and cached in self.get_native_models():
                     return cached
         except (json.JSONDecodeError, OSError, KeyError) as e:
             logger.warning(f"读取 agents_config.json 获取默认模型失败: {e}")
 
-        # Fallback: 返回第一个可用的模型
-        models = self.get_all_models()
+        # Fallback: 返回第一个可用的原生模型；CLI 委托运行时的模型不能作为隐式默认
+        models = self.get_native_models()
         if models:
             logger.warning(f"未找到 agents_config.json main agent 的 model 配置，回退到: {models[0]}")
             return models[0]
@@ -517,6 +613,11 @@ class ModelManager:
         return {
             "max_retries": retry.get("max_retries", 3),
             "delays": retry.get("delays", [5, 15, 30]),
+            "budget_seconds": retry.get("budget_seconds", 900),
+            "initial_delay": retry.get("initial_delay", 1),
+            "max_delay": retry.get("max_delay", 30),
+            "jitter": retry.get("jitter", 0.2),
+            "stream_interrupt_limit": retry.get("stream_interrupt_limit", 5),
         }
 
     def get_provider_type(self, provider_id: str) -> str:
@@ -537,6 +638,9 @@ class ModelManager:
             if isinstance(models_config, dict)
             else {}
         )
+        validate_model_runtime_override(fallback_type, model_config)
+        if fallback_type == CLI_PROVIDER_TYPE:
+            validate_cli_name(provider.get("cli"))
         if not isinstance(model_config, dict):
             return fallback_type
         model_provider_type = model_config.get("provider_type")
@@ -662,16 +766,22 @@ class ModelManager:
         model_params = get_model_param_schema(provider_type)
         schema["api_format"] = get_api_format(provider_type)
         schema["model_params"] = model_params
+        schema["reasoning_control"] = get_reasoning_control(provider_type)
         schema["reasoning_efforts"] = list(
             model_params.get("reasoning_effort", {}).get("options", [])
         )
         return schema
 
     def get_all_schemas(self) -> Dict:
-        """获取所有供应商的超参数 Schema"""
+        """获取供应商模板 Schema（供前端新增表单）。
+
+        cli_agent 没有凭据与 Base URL 表单，在模型选择区的 CLI 分组确认前不作为
+        模板列出；实例仍可经配置文件或 API 创建，按名查询 Schema 不受影响。
+        """
         return {
             provider_id: self.get_provider_schema(provider_id)
             for provider_id in PROVIDER_SCHEMAS
+            if provider_id != "cli_agent"
         }
 
     def get_provider_capabilities(self, provider_id: str) -> Dict:
@@ -680,11 +790,24 @@ class ModelManager:
         model_params = get_model_param_schema(provider_type)
         return {
             "provider_type": provider_type,
+            "reasoning_control": get_reasoning_control(provider_type),
             "reasoning_efforts": list(
                 model_params.get("reasoning_effort", {}).get("options", [])
             ),
             "model_params": model_params,
         }
+
+    def _model_config_entry(self, provider: Dict | None, model_name: str) -> Dict:
+        if not isinstance(provider, dict):
+            return {}
+        models_config = provider.get("models_config", {})
+        if not isinstance(models_config, dict):
+            return {}
+        model_config = models_config.get(model_name, {})
+        return model_config if isinstance(model_config, dict) else {}
+
+    def _explicit_image_input(self, model_config: Dict) -> bool:
+        return model_config.get("supports_image_input") is True
 
     def get_model_capabilities(self, model_override: str) -> Dict:
         """Return parameter fields claimed by the selected model Adapter."""
@@ -693,12 +816,17 @@ class ModelManager:
         provider_id, model_name = model_override.split(":", 1)
         provider_type = self.get_model_provider_type(provider_id, model_name)
         model_params = get_model_param_schema(provider_type)
+        provider = self.get_provider(provider_id)
         return {
             "provider_type": provider_type,
+            "reasoning_control": get_reasoning_control(provider_type),
             "reasoning_efforts": list(
                 model_params.get("reasoning_effort", {}).get("options", [])
             ),
             "model_params": model_params,
+            "supports_image_input": self._explicit_image_input(
+                self._model_config_entry(provider, model_name)
+            ),
         }
 
     def get_max_context_tokens(self, model_override: str | None = None) -> int:
@@ -708,7 +836,7 @@ class ModelManager:
             model_override: 模型覆盖，格式 "provider_id:model_name"
 
         Returns:
-            模型的最大上下文token数，默认返回128000
+            模型的最大上下文token数，未配置时返回 DEFAULT_MAX_CONTEXT_TOKENS
         """
         if model_override and ":" in model_override:
             provider_id, model_name = model_override.split(":", 1)
@@ -746,8 +874,7 @@ class ModelManager:
             provider_id, model_name = model_override.split(":", 1)
             provider = self.get_provider(provider_id)
             if provider:
-                models_config = provider.get("models_config", {})
-                model_config = models_config.get(model_name, {})
+                model_config = self._model_config_entry(provider, model_name)
                 return {
                     "provider_id": provider_id,
                     "model_name": model_name,
@@ -757,6 +884,7 @@ class ModelManager:
                     "provider_type": self.get_model_provider_type(
                         provider_id, model_name
                     ),
+                    "supports_image_input": self._explicit_image_input(model_config),
                 }
 
         # 使用默认模型
@@ -769,6 +897,7 @@ class ModelManager:
             "model_name": "",
             "maxContextTokens": DEFAULT_MAX_CONTEXT_TOKENS,
             "provider_name": "",
+            "supports_image_input": False,
         }
 
 

@@ -44,11 +44,6 @@ def executor_lease_path(data_dir: Path, executor_id: str) -> Path:
     return Path(data_dir) / "system" / filename
 
 
-def executor_init_lease_path(data_dir: Path) -> Path:
-    """Serialize instance-directory writes while members boot in parallel."""
-    return Path(data_dir) / "system" / "workflow-executor-init.lock"
-
-
 def _pool_state_path(data_dir: Path) -> Path:
     return Path(data_dir) / "system" / POOL_STATE_FILENAME
 
@@ -200,6 +195,11 @@ class WorkflowExecutorPool:
     async def start(self) -> WorkflowExecutorPool:
         if self._started or self._supervisors:
             raise RuntimeError("Workflow Executor pool already started")
+        if not hasattr(asyncio, "start_unix_server"):
+            raise RuntimeError(
+                "WORKFLOW_EXECUTOR_MODE=process 依赖 Unix 套接字，当前系统不支持，"
+                "请改为 inline"
+            )
         previous_ids = set(load_recorded_executor_ids(self.data_dir))
         retired_ids = sorted(previous_ids.difference(self.executor_ids))
         try:
@@ -220,25 +220,13 @@ class WorkflowExecutorPool:
                     event_handler=self.event_handler,
                 )
                 self._supervisors[executor_id] = supervisor
-            # Keep sibling starts running so stop() can reap every created member.
-            results = await asyncio.gather(
-                *(
-                    self._supervisors[executor_id].start()
-                    for executor_id in self.executor_ids
-                ),
-                return_exceptions=True,
-            )
-            failures = [
-                result for result in results if isinstance(result, BaseException)
-            ]
-            if failures:
-                raise failures[0]
+                await supervisor.start()
             _save_pool_state(self.data_dir, self.executor_ids)
             self._started = True
             return self
-        finally:
-            if not self._started:
-                await self.stop()
+        except Exception:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         self._started = False

@@ -6,6 +6,8 @@ import hashlib
 import json
 from typing import Any
 
+from src.extension_api.unsupported import missing_method_message, reject_unsupported_task_options
+
 
 _SENSITIVE_KEYS = frozenset(
     {
@@ -93,19 +95,34 @@ def _redact_sensitive_values(value: Any) -> Any:
     return value
 
 
+def _identity_prompt_sections(sections: list) -> list:
+    """仅会话的 global_instructions 不参与身份哈希。
+
+    升级追加这个分段时，进行中的工作流任务不会因为模板哈希变化被拒绝。
+    其他分段，包括其他 chat_only 分段，仍然参与哈希。
+    """
+    return [
+        section
+        for section in sections
+        if not (
+            isinstance(section, dict)
+            and section.get("name") == "global_instructions"
+            and section.get("chat_only") is True
+        )
+    ]
+
+
 def build_effective_agent_definition(
     agent_type: str,
     *,
     prompt_manager,
     prompt_builder=None,
     model_override: str | None = None,
-    model_params_override: dict[str, Any] | None = None,
 ) -> dict | None:
     """Build the execution-sensitive Agent identity used by runtime guards.
 
-    Task-scoped model and model-parameter overlays are part of the effective
-    identity because Workflow Agent nodes may select them independently from
-    the Agent definition.
+    The node's own model choice is part of the effective identity because
+    Workflow Agent nodes may select it independently from the Agent definition.
     """
     from src.agent.definition import get_agent_definition
     from src.core.model_manager import get_model_manager
@@ -128,7 +145,7 @@ def build_effective_agent_definition(
             "拒绝生成可能错误的有效 Agent definition"
         )
     prompt_sections = prompt_manager.get_sections(definition.prompt_template)
-    static_base_prompt = prompt_builder.build_static_workflow_base(agent_type)
+    static_base_prompt = prompt_builder.build_static_workflow_base(definition.agent_type)
     model_manager = get_model_manager()
     effective_model = model_override or definition.model
     provider_id, separator, model_name = str(effective_model or "").partition(":")
@@ -149,7 +166,6 @@ def build_effective_agent_definition(
         ),
     }
     effective_model_params = dict(definition.model_params or {})
-    effective_model_params.update(model_params_override or {})
     return {
         "schema_version": "effective_agent_definition.v3",
         "agent_type": definition.agent_type,
@@ -168,7 +184,9 @@ def build_effective_agent_definition(
         "model_params_semantic_sha256": _canonical_sha256(
             _semantic_identity_values(effective_model_params)
         ),
-        "prompt_template_sections_sha256": _canonical_sha256(prompt_sections),
+        "prompt_template_sections_sha256": _canonical_sha256(
+            _identity_prompt_sections(prompt_sections)
+        ),
         "static_base_system_prompt_sha256": _canonical_sha256(
             static_base_prompt
         ),
@@ -195,6 +213,10 @@ class WorkflowRuntimeFacade:
         self._prompt_manager = prompt_manager
         self._prompt_builder = prompt_builder
 
+    def __getattr__(self, name: str) -> Any:
+        # Still an AttributeError, so a Plugin may probe for a method with hasattr().
+        raise AttributeError(missing_method_message(type(self).__name__, name))
+
     def get_workflow(self, workflow_id: str) -> dict | None:
         return self._manager.get_workflow(workflow_id)
 
@@ -219,18 +241,18 @@ class WorkflowRuntimeFacade:
         workflow_id: str,
         *,
         parameter_values: dict[str, Any] | None = None,
-        node_model_overrides: dict[str, str] | None = None,
-        node_model_params_overrides: dict[str, dict[str, Any]] | None = None,
         disabled_node_ids: list[str] | None = None,
         workspace_override: str | None = None,
         scheme_id: str | None = None,
         selected_node_ids: list[str] | None = None,
+        **unsupported: Any,
     ) -> dict | None:
+        reject_unsupported_task_options(unsupported)
+        if unsupported:
+            raise TypeError(f"create_task() got an unexpected keyword argument {next(iter(unsupported))!r}")
         return self._manager.create_task(
             workflow_id,
             parameter_values=parameter_values,
-            node_model_overrides=node_model_overrides,
-            node_model_params_overrides=node_model_params_overrides,
             disabled_node_ids=disabled_node_ids,
             workspace_override=workspace_override,
             scheme_id=scheme_id,

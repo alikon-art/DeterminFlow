@@ -27,10 +27,16 @@ def main() -> int:
         action="store_true",
         help="Fail unless the tracked lock matches the current official main.",
     )
+    parser.add_argument(
+        "--plugin-repository",
+        type=Path,
+        help="Lock the checked-out commit of this local Git repository instead of the official main.",
+    )
     options = parser.parse_args()
     repo_root = options.repo_root.resolve()
     latest = resolve_latest_official_plugin_lock(
-        repo_root, repo_root / "config" / "plugin-sources.json"
+        repo_root, repo_root / "config" / "plugin-sources.json",
+        repository=options.plugin_repository,
     )
     if options.check:
         locked = load_official_plugin_lock(repo_root)

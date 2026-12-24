@@ -20,17 +20,18 @@ import src.config as config_module
 import src.workflow.executor_supervisor as executor_supervisor_module
 import src.workflow.manager as workflow_manager_module
 from src.workflow.executor_pool import WorkflowExecutorPool
-from src.workflow.executor_process import force_kill_pid, process_is_alive
 from src.workflow.manager import WorkflowManager
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POOL_SIZE = 2
-POOL_STARTUP_TIMEOUT = 30.0
+# Same budget as WorkflowExecutorSupervisor's 60s default. A 1 CPU Linux
+# start and restart both become pingable after 30s and before 60s.
+POOL_STARTUP_TIMEOUT = 60.0
 POOL_SHUTDOWN_TIMEOUT = 10.0
 WAIT_INTERVAL = 0.05
 TASK_WAIT_TIMEOUT = 20.0
-RESTART_WAIT_TIMEOUT = 30.0
+RESTART_WAIT_TIMEOUT = 60.0
 PROCESS_WAIT_TIMEOUT = 10.0
 
 QUICK_SCRIPT = """\
@@ -41,17 +42,21 @@ import time
 
 root = Path(os.environ["DETERMINFLOW_MARKER_DIR"])
 root.mkdir(parents=True, exist_ok=True)
+hold = Path(os.environ["DETERMINFLOW_HOLD_DIR"]) / os.environ["TASK_ID"]
+hold.mkdir(parents=True, exist_ok=True)
 started_at = time.time()
-cpu_started_at = time.process_time()
-value = 0
-while time.process_time() - cpu_started_at < 0.15:
-    value = (value * 33 + 17) % 1000003
+# The Controller releases all scripts only after both members have started
+# two Tasks. This proves overlap without a CPU workload or a guessed delay.
+temporary = hold / "ready.tmp"
+temporary.write_text(str(os.getpid()), encoding="utf-8")
+temporary.replace(hold / "ready")
+while not (hold / "release").exists():
+    time.sleep(0.05)
 (root / os.environ["TASK_ID"]).write_text(json.dumps({
     "pid": os.getpid(),
     "ppid": os.getppid(),
     "started_at": started_at,
     "completed_at": time.time(),
-    "value": value,
 }), encoding="utf-8")
 print("<script_out>ok</script_out>")
 """
@@ -59,7 +64,6 @@ print("<script_out>ok</script_out>")
 HOLD_SCRIPT = """\
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -67,7 +71,7 @@ task_id = os.environ["TASK_ID"]
 root = Path(os.environ["DETERMINFLOW_HOLD_DIR"]) / task_id
 root.mkdir(parents=True, exist_ok=True)
 (root / "script.pid").write_text(str(os.getpid()), encoding="utf-8")
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(180)"])
+child = subprocess.Popen(["sleep", "180"])
 (root / "child.pid").write_text(str(child.pid), encoding="utf-8")
 (root / "ready").write_text("1", encoding="utf-8")
 try:
@@ -117,14 +121,21 @@ class ProcessTracker:
 
     def live(self) -> list[int]:
         live = {pid for pid in self.pids if process_alive(pid)}
-        if os.name != "nt":
-            for group_id in self.group_ids:
-                live.update(pids_with_pgid(group_id))
+        for group_id in self.group_ids:
+            live.update(pids_with_pgid(group_id))
         return sorted(live)
 
 
 def process_alive(pid: int) -> bool:
-    return process_is_alive(pid)
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def pids_with_pgid(pgid: int) -> set[int]:
@@ -206,7 +217,17 @@ def executor_runtime_isolation(tmp_path: Path):
         patcher.undo()
 
 
+def disable_process_checkpoints(monkeypatch) -> None:
+    # Every real Executor is a separate process, even when a test's Controller
+    # manager is assembled inline. SQLite checkpoints only allow inline, so
+    # process tests always run with checkpoints off.
+    monkeypatch.setenv("SESSION_CHECKPOINT_ENABLED", "false")
+    monkeypatch.setattr(config_module, "SESSION_CHECKPOINT_ENABLED", False)
+    monkeypatch.setattr(config_module, "SESSION_CHECKPOINT", config_module.load_session_checkpoint_settings(executor_mode="process"))
+
+
 def isolate_executor_runtime(tmp_path: Path, monkeypatch) -> IsolatedExecutorRuntime:
+    disable_process_checkpoints(monkeypatch)
     data_dir = tmp_path / "data"
     config_dir = tmp_path / "config"
     logs_dir = tmp_path / "logs"
@@ -395,9 +416,10 @@ def release_hold(runtime: IsolatedExecutorRuntime, task_id: str | None = None) -
 
 def force_kill_pids(pids: list[int]) -> None:
     for pid in pids:
-        force_kill_pid(pid)
-        if os.name == "nt":
-            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         try:
             os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):

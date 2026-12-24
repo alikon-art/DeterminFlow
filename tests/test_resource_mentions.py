@@ -1,13 +1,16 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
+from urllib.parse import quote
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from src import config
 from src.agent.definition import ALL_AGENT_DISALLOWED_TOOLS, AgentDefinition
+from src.agent.message_context import compose_user_model_content
 from src.agent.session import AgentSession
 from src.core.message_attachments import (
     retain_message_attachments,
@@ -61,6 +64,7 @@ def resources(monkeypatch):
         "compressor": {"sections": [{"name": "compressor_identity", "content": "compressor intro"}]},
     }}
     prompts = SimpleNamespace(
+        owners=lambda *args, **kwargs: {},
         get_config=lambda: config,
         list_agent_types=lambda: sorted(config["agents"]),
         get_sections=lambda template: config["agents"][template]["sections"],
@@ -68,8 +72,8 @@ def resources(monkeypatch):
     )
     app = FastAPI()
     app.state.session_manager = sessions
-    app.state.skill_manager = SimpleNamespace(list_all=lambda: skills)
-    app.state.rule_manager = SimpleNamespace(list_all=lambda: rules)
+    app.state.skill_manager = SimpleNamespace(list_all=lambda: skills, config_manager=None)
+    app.state.rule_manager = SimpleNamespace(list_all=lambda: rules, config_manager=None)
     app.state.prompt_manager = prompts
     app.state.workflow_manager = SimpleNamespace(list_workflows=lambda **_: [
         {"workflow_id": "flow-1", "name": "发布检查"},
@@ -161,6 +165,29 @@ def test_prompt_catalog_tracks_added_and_removed_templates(resources):
     }).json() == {"items": [], "total": 0, "has_more": False}
 
 
+@pytest.mark.parametrize("kind,item_id", [
+    ("agent", "reviewer"), ("prompt", "plugin.prompt/说明"), ("skill", "plugin.review"), ("rule", "format"),
+])
+def test_catalog_includes_the_resource_policy_access(resources, kind, item_id):
+    policy = SimpleNamespace(owners=lambda *args, **kwargs: {item_id: "demo"})
+    if kind == "agent":
+        resources.app.state.agent_config_manager = policy
+    elif kind == "prompt":
+        resources.config["agents"][item_id] = {"sections": []}
+        resources.prompts.owners = policy.owners
+    else:
+        getattr(resources.app.state, f"{kind}_manager").config_manager = policy
+    response = resources.client.get("/api/sessions/current/mention-resources", params={"resource_type": kind})
+    assert response.status_code == 200
+    items = response.json()["items"]
+    reference_id = quote(item_id, safe="") if kind == "prompt" else item_id
+    item = next(item for item in items if item["resource_id"] == reference_id)
+    assert item["resource_access"] == {
+        "owner": "demo", "editable_fields": ["model", "model_params"] if kind == "agent" else [],
+    }
+    assert all("resource_access" not in item for item in items if item["resource_id"] != reference_id)
+
+
 def test_catalog_is_live_and_never_loads_other_sessions(resources):
     resources.sessions.get_session = Mock(side_effect=resources.sessions.get_session)
     url = "/api/sessions/current/mention-resources"
@@ -170,6 +197,36 @@ def test_catalog_is_live_and_never_loads_other_sessions(resources):
     resources.skills.pop()
     page = resources.client.get(url, params={"resource_type": "skill"}).json()
     assert page["total"] == 1
+
+
+def test_mention_guard_reuses_current_session_only_within_each_request(resources, monkeypatch):
+    from src.web import checkpoint_branch_routes
+
+    check = Mock(wraps=checkpoint_branch_routes.assert_branch_entry)
+    monkeypatch.setattr(checkpoint_branch_routes, "assert_branch_entry", check)
+    replacement = SimpleNamespace(**{**vars(resources.current), "tools": []})
+    resources.sessions.get_session = Mock(side_effect=[resources.current, replacement])
+    url = "/api/sessions/current/mention-resources"
+    first = resources.client.get(url, params={"resource_type": "skill"})
+    assert first.status_code == 200 and all(item["available"] for item in first.json()["items"])
+    resources.sessions.get_session.assert_called_once_with("current")
+    check.assert_called_once_with(resources.current)
+    second = resources.client.get(url, params={"resource_type": "skill"})
+    assert second.status_code == 200 and all(not item["available"] for item in second.json()["items"])
+    assert resources.sessions.get_session.call_args_list == [call("current"), call("current")]
+    assert check.call_args_list == [call(resources.current), call(replacement)]
+
+
+def test_mention_origin_guard_rejects_before_reading_catalog(resources):
+    resources.current.external_ref = "history:" + "a" * 32
+    resources.sessions.get_session = Mock(return_value=resources.current)
+    resources.app.state.skill_manager.list_all = Mock(side_effect=AssertionError("forbidden catalog read"))
+    response = resources.client.get(
+        "/api/sessions/current/mention-resources", params={"resource_type": "skill"},
+    )
+    assert response.status_code == 403 and response.json()["detail"]["code"] == "session_entry_forbidden"
+    resources.sessions.get_session.assert_called_once_with("current")
+    resources.app.state.skill_manager.list_all.assert_not_called()
 
 
 def test_missing_tool_disables_insertion_without_granting_access(resources):
@@ -216,6 +273,9 @@ def test_mixed_attachments_validate_and_survive_editing():
     assert retain_message_attachments([resource, file], resource["reference_text"]) == [resource]
 
 
+# Unsupported and non-scalar type, empty identity, empty or missing source
+# mention, empty name, absolute path and overlong identity cover separate
+# attachment constraints.
 @pytest.mark.parametrize("update", [
     {"resource_type": "unknown"}, {"resource_type": []}, {"resource_id": ""},
     {"reference_text": ""}, {"reference_text": "不在正文"}, {"name": ""},
@@ -360,15 +420,80 @@ class _EmptyGraph:
             yield event
 
 
-def test_reference_metadata_survives_send_edit_and_failed_turn_restore(monkeypatch):
-    import src.config as config
+def _control_user_message_injection(monkeypatch, injection_enabled):
+    monkeypatch.setattr(config, "USER_MESSAGE_INJECTION_ENABLED", injection_enabled)
+    if injection_enabled:
+        monkeypatch.setattr(
+            "src.agent.session._load_user_injection_config",
+            lambda: {
+                "sections": [
+                    {
+                        "name": "timestamp",
+                        "content": "当前时间: {{timestamp}}",
+                        "enabled": True,
+                        "order": 0,
+                        "token_estimate": 15,
+                    }
+                ]
+            },
+        )
+        return
 
-    monkeypatch.setattr(config, "USER_MESSAGE_INJECTION_ENABLED", False)
+    def fail_if_loaded():
+        raise AssertionError("disabled injection must not load section configuration")
+
+    monkeypatch.setattr("src.agent.session._load_user_injection_config", fail_if_loaded)
+
+
+def _assert_reference_payload_and_user_boundary(
+    session, content, *, injection_enabled, attachments,
+):
+    record = session.record[0]
+    human = session.lc_messages[0]
+    injection_meta = record.get("injection_meta") or []
+    assert record["content"] == content
+    assert record.get("attachments", []) == attachments
+    assert "attachments" not in human.additional_kwargs
+    if injection_enabled:
+        assert injection_meta
+        assert any(
+            str(item.get("content", "")).startswith("当前时间: ")
+            and "{{timestamp}}" not in str(item.get("content", ""))
+            for item in injection_meta
+        )
+        assert human.additional_kwargs.get("display_content") == content
+        assert human.content == compose_user_model_content(
+            content, injection_meta=injection_meta,
+        )
+        assert "<SYSTEM_INJECTION>" in human.content
+        assert f"<USER_MESSAGE>\n{content}\n</USER_MESSAGE>" in human.content
+        return
+    assert injection_meta == []
+    assert human.content == content
+    assert "<SYSTEM_INJECTION>" not in human.content
+    assert "<USER_MESSAGE>" not in human.content
+
+
+@pytest.mark.parametrize(
+    "injection_enabled",
+    [False, True],
+    ids=["injection_off", "injection_on"],
+)
+def test_reference_metadata_survives_send_edit_and_failed_turn_restore(
+    monkeypatch, tmp_path, injection_enabled,
+):
+    # _EmptyGraph writes no native input checkpoint. Checkpoint-on editing is
+    # covered by the native counterpart.
+    monkeypatch.setattr("src.agent.session.SESSIONS_DIR", tmp_path)
+    monkeypatch.setattr(config, "SESSION_INDEX_ENABLED", False)
+    monkeypatch.setattr(config, "SESSION_CHECKPOINT_ENABLED", False)
+    _control_user_message_injection(monkeypatch, injection_enabled)
     resource = _reference()
     content = f'用 {resource["reference_text"]} 检查代码'
+    edited = content + "，关注性能"
 
     async def scenario():
-        session = AgentSession(session_type="sub", agent_type="test")
+        session = AgentSession(session_type="main", agent_type="test")
         session.compiled_graph = _EmptyGraph()
 
         async def no_op(*_args, **_kwargs):
@@ -377,21 +502,28 @@ def test_reference_metadata_survives_send_edit_and_failed_turn_restore(monkeypat
         session.async_save = no_op
         session._check_and_compress_messages = no_op
         await session.send_message(content, max_rounds=1, attachments=[resource])
-        assert session.record[0]["attachments"] == [resource]
-        assert session.lc_messages[0].content == content
-        assert "attachments" not in session.lc_messages[0].additional_kwargs
+        _assert_reference_payload_and_user_boundary(
+            session, content, injection_enabled=injection_enabled, attachments=[resource],
+        )
         session.failed_turn = {
             "failure_id": "failure", "content": content, "attachments": [resource],
             "retryable": True, "tool_started": False, "attempt_count": 1,
         }
         restored = AgentSession.from_dict(session.to_dict())
         assert restored.failed_turn["attachments"] == [resource]
-        session.failed_turn = None
-        await session.edit_message_and_resend(
-            session.record[0]["id"], content + "，关注性能",
+        assert restored.failed_turn["content"] == content
+        _assert_reference_payload_and_user_boundary(
+            restored, content, injection_enabled=injection_enabled, attachments=[resource],
         )
-        assert session.record[0]["attachments"] == [resource]
+        session.failed_turn = None
+        await session.edit_message_and_resend(session.record[0]["id"], edited)
+        _assert_reference_payload_and_user_boundary(
+            session, edited, injection_enabled=injection_enabled, attachments=[resource],
+        )
         await session.edit_message_and_resend(session.record[0]["id"], "不再引用资源")
-        assert session.record[0].get("attachments", []) == []
+        _assert_reference_payload_and_user_boundary(
+            session, "不再引用资源",
+            injection_enabled=injection_enabled, attachments=[],
+        )
 
     asyncio.run(scenario())

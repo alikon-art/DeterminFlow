@@ -59,33 +59,3 @@ class WorkflowCompatibilityMixin:
         result = self.list_tasks(workflow_id, limit=1)
         tasks = result["tasks"] if isinstance(result, dict) else result
         return tasks[0] if tasks else None
-
-    def get_run_history(
-        self,
-        workflow_id: str,
-        limit: int = 20,
-    ) -> list[dict]:
-        """获取运行历史；优先读取当前 Task 记录。"""
-        result = self.list_tasks(workflow_id, limit=limit)
-        tasks = result["tasks"] if isinstance(result, dict) else result
-        if tasks:
-            return tasks
-
-        try:
-            runs_dir = self._resolve_wf_dir(workflow_id) / "runs"
-        except ValueError:
-            return []
-        if not runs_dir.exists():
-            return []
-
-        records: list[dict] = []
-        for run_file in sorted(runs_dir.iterdir(), reverse=True):
-            if run_file.suffix != ".json":
-                continue
-            try:
-                records.append(json.loads(run_file.read_text(encoding="utf-8")))
-            except Exception:
-                continue
-            if len(records) >= limit:
-                break
-        return records

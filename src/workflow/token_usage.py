@@ -136,7 +136,7 @@ def _attach_group_costs(
 
 
 def _iter_node_states(node_states: dict, parent_id: str = ""):
-    """Yield top-level and subprocess child states with stable qualified IDs."""
+    """Yield live and archived usage with stable qualified IDs."""
     for raw_node_id, raw_state in node_states.items():
         node_id = f"{parent_id}/{raw_node_id}" if parent_id else str(raw_node_id)
         if isinstance(raw_state, dict):
@@ -144,6 +144,11 @@ def _iter_node_states(node_states: dict, parent_id: str = ""):
         else:
             state = vars(raw_state)
         yield node_id, str(raw_node_id), state
+        archives = state.get("archived_child_usage", [])
+        if isinstance(archives, list):
+            for archive in archives:
+                if isinstance(archive, dict):
+                    yield from _iter_node_states(archive, node_id)
         child_states = state.get("child_states", {})
         if isinstance(child_states, dict):
             yield from _iter_node_states(child_states, node_id)

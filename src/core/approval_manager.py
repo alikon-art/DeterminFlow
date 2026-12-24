@@ -143,6 +143,7 @@ class ApprovalManager:
             return request.status
         except asyncio.TimeoutError:
             request.status = "timeout"
+            request._event.set()
             self.pending_approvals.pop(request_id, None)
             self._emit_resolved_event(request)
             logger.warning(f"审批请求超时: {request_id}")
@@ -190,6 +191,7 @@ class ApprovalManager:
             try:
                 if datetime.fromisoformat(req.expires_at) < now:
                     req.status = "timeout"
+                    req._event.set()
                     expired_ids.append(req_id)
             except (ValueError, TypeError):
                 continue

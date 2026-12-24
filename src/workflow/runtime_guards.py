@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
@@ -150,6 +151,7 @@ def _library_script_attestation(
     node: dict,
     *,
     values: dict[str, str],
+    memo: dict[tuple[str, str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     params = node.get("node_params") or {}
     if node.get("node_type") != "script":
@@ -177,10 +179,14 @@ def _library_script_attestation(
             f"Script Library 引用不完整: node={node.get('id')}"
         )
 
+    key = (group, script_name, script_type)
+    if memo is not None and key in memo:
+        return deepcopy(memo[key])
+
     from .script_library import ScriptLibraryError, get_script_library
 
     try:
-        return get_script_library().attest(
+        attestation = get_script_library().attest(
             group,
             script_name,
             script_type,
@@ -189,6 +195,10 @@ def _library_script_attestation(
         raise WorkflowRuntimeGuardError(
             f"无法冻结 Script Library 运行身份: node={node.get('id')}: {exc}"
         ) from exc
+    if memo is None:
+        return attestation
+    memo[key] = attestation
+    return deepcopy(attestation)
 
 
 def _freeze_agent_identity(
@@ -215,15 +225,12 @@ def _freeze_agent_identity(
         if raw_model_override
         else ""
     )
-    model_params_override = (node.get("node_params") or {}).get(
-        MODEL_PARAMS_OVERRIDE_KEY
-    )
-    if not isinstance(model_params_override, dict):
-        model_params_override = {}
+    # A new identity never covers the leftover overlay of an older Task.
+    (node.get("node_params") or {}).pop(MODEL_PARAMS_OVERRIDE_KEY, None)
+    guard.pop("model_params_override_sha256", None)
     effective = effective_agent_resolver(
         agent_type,
         model_override=model_override or None,
-        model_params_override=model_params_override,
     )
     if effective is None:
         raise WorkflowRuntimeGuardError(
@@ -232,9 +239,6 @@ def _freeze_agent_identity(
     guard.update({
         "agent_type": agent_type,
         "model_override": model_override,
-        "model_params_override_sha256": effective_agent_definition_sha256(
-            model_params_override
-        ),
         "effective_agent_definition_sha256": (
             effective_agent_definition_sha256(effective)
         ),
@@ -325,6 +329,7 @@ def build_workflow_execution_identity(
     """Expose hashes of the actual inline scripts used by Core execution."""
     scripts: list[dict[str, Any]] = []
     library_scripts: list[dict[str, Any]] = []
+    library_attestations: dict[tuple[str, str, str], dict[str, Any]] = {}
     values = _freeze_values(definition, None)
     for node in definition.get("nodes", []):
         script_path = _inline_script_path(workflow_dir, node)
@@ -347,7 +352,11 @@ def build_workflow_execution_identity(
         scripts.append(script_identity)
         continue
     for node in definition.get("nodes", []):
-        attestation = _library_script_attestation(node, values=values)
+        attestation = _library_script_attestation(
+            node,
+            values=values,
+            memo=library_attestations,
+        )
         if attestation is None:
             continue
         library_scripts.append({

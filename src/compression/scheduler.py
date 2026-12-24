@@ -23,13 +23,13 @@ logger = logging.getLogger(__name__)
 class CompressionScheduler:
     """
     压缩调度器 - 调度引擎
-
+    
     职责：
     1. 根据CompressionChecker的决策执行相应的压缩策略
     2. 协调压缩后处理
     3. 管理历史快照
     """
-
+    
     def __init__(self):
         self.config_manager = get_compression_config_manager()
         self.micro_strategy = MicroCompactStrategy()
@@ -37,33 +37,37 @@ class CompressionScheduler:
         self.reactive_strategy = ReactiveCompactStrategy()
         self.post_processor = get_post_processor()
         self.transcript_saver = get_transcript_saver()
-
+    
     async def execute(
         self,
         decision: CompressionDecision,
         messages: List[BaseMessage],
         session_id: str = "",
         agent_id: str = "",
-        model_override: str | None = None
+        model_override: str | None = None,
+        model_params: dict | None = None,
+        request_fingerprint: str | None = None,
     ) -> List[BaseMessage]:
         """
         执行压缩策略
-
+        
         Args:
             decision: 压缩决策
             messages: 当前消息列表
             session_id: 会话ID
             agent_id: Agent ID
             model_override: 模型覆盖
-
+            model_params: 会话模型参数（FullCompact 摘要请求沿用）
+            request_fingerprint: 会话的网关路由身份（FullCompact 摘要请求沿用）
+            
         Returns:
             压缩后的消息列表
         """
         if decision.strategy == CompressionStrategy.NONE:
             return messages
-
+        
         logger.info(f"执行压缩策略: {decision.strategy.value}, 原因: {decision.reason}")
-
+        
         try:
             # 执行压缩策略
             if decision.strategy == CompressionStrategy.MICRO:
@@ -74,7 +78,9 @@ class CompressionScheduler:
             elif decision.strategy == CompressionStrategy.FULL:
                 compressed_messages = await self.execute_full_compact(
                     messages, session_id=session_id, agent_id=agent_id,
-                    model_override=model_override
+                    model_override=model_override,
+                    model_params=model_params,
+                    request_fingerprint=request_fingerprint,
                 )
             elif decision.strategy == CompressionStrategy.REACTIVE:
                 compressed_messages = await self.execute_reactive_compact(
@@ -83,15 +89,15 @@ class CompressionScheduler:
             else:
                 logger.warning(f"未知的压缩策略: {decision.strategy}")
                 return messages
-
+            
             logger.info(f"压缩完成: {len(messages)} -> {len(compressed_messages)} 条消息")
             return compressed_messages
-
+            
         except Exception as e:
             logger.error(f"压缩执行失败: {e}", exc_info=True)
             # 压缩失败时返回原始消息
             return messages
-
+    
     async def _execute_with_snapshots(
         self,
         strategy_fn,
@@ -137,11 +143,13 @@ class CompressionScheduler:
         messages: List[BaseMessage],
         *,
         max_context_tokens: int,
+        model: str | None = None,
     ) -> List[BaseMessage]:
         """仅构造当前 LLM 请求视图，不写压缩快照。"""
         return self.micro_strategy.compact_for_request(
             messages,
             max_context_tokens=max_context_tokens,
+            model=model,
         )
 
     async def execute_full_compact(
@@ -149,11 +157,18 @@ class CompressionScheduler:
         messages: List[BaseMessage],
         session_id: str = "",
         agent_id: str = "",
-        model_override: str | None = None
+        model_override: str | None = None,
+        model_params: dict | None = None,
+        request_fingerprint: str | None = None,
     ) -> List[BaseMessage]:
         """执行FullCompact策略"""
         async def _run(msgs):
-            return await self.full_strategy.execute(msgs, model_override=model_override)
+            return await self.full_strategy.execute(
+                msgs,
+                model_override=model_override,
+                model_params=model_params,
+                request_fingerprint=request_fingerprint,
+            )
         return await self._execute_with_snapshots(
             _run, messages, "full", session_id, agent_id,
             post_process_fn=lambda msgs: self.post_processor.process(msgs, session_id=session_id),
@@ -169,7 +184,7 @@ class CompressionScheduler:
         return await self._execute_with_snapshots(
             self.reactive_strategy.execute, messages, "reactive", session_id, agent_id
         )
-
+    
     def get_compression_stats(
         self,
         original_messages: List[BaseMessage],

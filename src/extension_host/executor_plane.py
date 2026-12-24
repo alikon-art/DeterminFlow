@@ -36,7 +36,6 @@ class ExtensionExecutorPlaneMixin:
     async def start_executor(self, runtime) -> None:
         """Enable loaded file resources without Controller lifecycle or HTTP."""
         self._runtime = runtime
-        self._stopping = False
         for extension_id in self._load_order:
             if self._states[extension_id]["status"] != "loaded":
                 continue
@@ -103,8 +102,7 @@ class ExtensionExecutorPlaneMixin:
         logger.warning("扩展 Executor 降级: %s: %s", owner, exc, exc_info=True)
 
     async def stop_executor(self) -> None:
-        """Revoke Executor-plane tools and hooks without stopping processes."""
-        self._stopping = True
+        """Revoke Executor-plane tools and hooks without the controller stop path."""
         runtime = self._runtime
         for extension_id in reversed(self._load_order):
             was_executor_owner = (

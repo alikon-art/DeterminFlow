@@ -16,17 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .executor_client import ExecutorUnavailable, WorkflowExecutorClient
-from .executor_events import ControllerEventReceiver, EventHandler
-from .executor_process import ExecutorProcessTree
 from .executor_protocol import ExecutorIdentity
-from .executor_transport import (
-    AUTH_TOKEN_ENV,
-    LOOPBACK_HOST,
-    generate_auth_token,
-    restrict_private_path,
-    wait_for_endpoint_file,
-)
+from .executor_events import ControllerEventReceiver, EventHandler
 from src.config import DATA_DIR
+from src.core.process_groups import process_identity, terminate_session
 
 
 logger = logging.getLogger(__name__)
@@ -80,12 +73,10 @@ class WorkflowExecutorSupervisor:
         self.event_handler = event_handler
         self._runtime_dir: Path | None = None
         self._process: asyncio.subprocess.Process | None = None
-        self._process_tree: ExecutorProcessTree | None = None
         self._monitor_task: asyncio.Task | None = None
         self._closing = False
         self.client: WorkflowExecutorClient | None = None
         self._event_receiver: ControllerEventReceiver | None = None
-        self._auth_token: str | None = None
         self._state_lock = threading.Lock()
         self._status = STATUS_STOPPED
         self._restart_count = 0
@@ -166,11 +157,10 @@ class WorkflowExecutorSupervisor:
         if not self._closing:
             self._set_status(STATUS_READY)
 
-    def _reap_process_tree(self) -> None:
-        tree = self._process_tree
-        self._process_tree = None
-        if tree is not None:
-            tree.reap()
+    @staticmethod
+    async def _kill_remaining_process_group(pid: int, owner=None) -> None:
+        """Reap old SID descendants, including each tool's independent group."""
+        await terminate_session(pid, owner)
 
     async def start(self) -> WorkflowExecutorClient:
         if self._process is not None:
@@ -178,31 +168,16 @@ class WorkflowExecutorSupervisor:
         self._closing = False
         self._set_status(STATUS_STARTING)
         self._runtime_dir = Path(tempfile.mkdtemp(prefix="determinflow-executor-"))
-        restrict_private_path(self._runtime_dir, 0o700)
-        try:
-            if self.event_handler is not None:
-                initial_identity = ExecutorIdentity(
-                    self.executor_id, uuid.uuid4().hex,
-                )
-                self._auth_token = generate_auth_token()
-                self._event_receiver = ControllerEventReceiver(
-                    initial_identity,
-                    self.event_handler,
-                    auth_token=self._auth_token,
-                )
-                await self._event_receiver.start()
-            await self._spawn()
-        except Exception:
-            self._process = None
-            if self._event_receiver is not None:
-                await self._event_receiver.close()
-                self._event_receiver = None
-            if self._runtime_dir is not None:
-                shutil.rmtree(self._runtime_dir, ignore_errors=True)
-                self._runtime_dir = None
-            self._auth_token = None
-            self._set_status(STATUS_STOPPED)
-            raise
+        os.chmod(self._runtime_dir, 0o700)
+        if self.event_handler is not None:
+            initial_identity = ExecutorIdentity(self.executor_id, uuid.uuid4().hex)
+            self._event_receiver = ControllerEventReceiver(
+                self._runtime_dir / "events.sock",
+                initial_identity,
+                self.event_handler,
+            )
+            await self._event_receiver.start()
+        await self._spawn()
         self._mark_ready_if_open()
         self._monitor_task = asyncio.create_task(
             self._monitor(), name=f"{self.executor_id}-supervisor"
@@ -212,29 +187,20 @@ class WorkflowExecutorSupervisor:
 
     async def _spawn(self) -> None:
         assert self._runtime_dir is not None
-        endpoint_path = self._runtime_dir / "rpc.endpoint"
-        endpoint_path.unlink(missing_ok=True)
+        socket_path = self._runtime_dir / "rpc.sock"
+        socket_path.unlink(missing_ok=True)
         identity = ExecutorIdentity(self.executor_id, uuid.uuid4().hex)
-        auth_token = generate_auth_token()
-        self._auth_token = auth_token
         if self._event_receiver is not None:
             self._event_receiver.update_identity(identity)
-            self._event_receiver.update_auth_token(auth_token)
         environment = os.environ.copy()
         environment["DETERMINFLOW_RUNTIME_ROLE"] = "workflow-executor"
-        environment[AUTH_TOKEN_ENV] = auth_token
-        event_host = LOOPBACK_HOST
-        event_port = 1
-        if self._event_receiver is not None:
-            event_host = self._event_receiver.endpoint.host
-            event_port = self._event_receiver.endpoint.port
-        process_tree = ExecutorProcessTree()
+        process_options = {"start_new_session": True} if os.name != "nt" else {}
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "src.workflow.executor_worker",
-            "--rpc-endpoint-path",
-            str(endpoint_path),
+            "--socket-path",
+            str(socket_path),
             "--executor-id",
             identity.executor_id,
             "--executor-epoch",
@@ -243,39 +209,21 @@ class WorkflowExecutorSupervisor:
             str(os.getpid()),
             "--lease-path",
             str(self.lease_path),
-            "--event-host",
-            event_host,
-            "--event-port",
-            str(event_port),
+            "--event-socket-path",
+            str(self._runtime_dir / "events.sock"),
             env=environment,
-            **process_tree.spawn_options(),
+            **process_options,
         )
+        process._determinflow_identity = process_identity(process.pid)
         self._process = process
-        self._process_tree = process_tree
-        try:
-            process_tree.attach(process.pid)
-        except Exception:
-            await self._abort_process(process)
-            raise
-        deadline = asyncio.get_running_loop().time() + self.startup_timeout
-        try:
-            endpoint = await wait_for_endpoint_file(
-                endpoint_path, process, deadline=deadline,
-            )
-        except Exception:
-            await self._abort_process(process)
-            raise
         if self.client is None:
-            self.client = WorkflowExecutorClient(
-                endpoint, identity, auth_token=auth_token,
-            )
+            self.client = WorkflowExecutorClient(socket_path, identity)
         else:
             self.client.update_identity(identity)
-            self.client.update_transport(endpoint, auth_token)
+        deadline = asyncio.get_running_loop().time() + self.startup_timeout
         while True:
             if process.returncode is not None:
                 self._record_exit_code(process.returncode)
-                self._reap_process_tree()
                 raise RuntimeError(
                     f"Workflow Executor exited during startup: {process.returncode}"
                 )
@@ -284,20 +232,16 @@ class WorkflowExecutorSupervisor:
                 return
             except ExecutorUnavailable:
                 if asyncio.get_running_loop().time() >= deadline:
-                    await self._abort_process(process)
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        process.kill()
+                        await process.wait()
+                    await self._kill_remaining_process_group(process.pid, process._determinflow_identity)
+                    self._record_exit_code(process.returncode)
                     raise TimeoutError("Workflow Executor startup timed out")
                 await asyncio.sleep(0.1)
-
-    async def _abort_process(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is None:
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-        self._record_exit_code(process.returncode)
-        self._reap_process_tree()
 
     async def _monitor(self) -> None:
         while not self._closing:
@@ -305,7 +249,7 @@ class WorkflowExecutorSupervisor:
             if process is None:
                 return
             return_code = await process.wait()
-            self._reap_process_tree()
+            await self._kill_remaining_process_group(process.pid, getattr(process, "_determinflow_identity", None))
             if self._closing:
                 self._record_exit_code(return_code)
                 return
@@ -374,7 +318,7 @@ class WorkflowExecutorSupervisor:
                     await process.wait()
         if process is not None and process.returncode is not None:
             self._record_exit_code(process.returncode)
-            self._reap_process_tree()
+            await self._kill_remaining_process_group(process.pid, getattr(process, "_determinflow_identity", None))
         self._process = None
         if self._monitor_task is not None:
             if self._monitor_task is not asyncio.current_task():
@@ -386,5 +330,4 @@ class WorkflowExecutorSupervisor:
                 self._event_receiver = None
             shutil.rmtree(self._runtime_dir, ignore_errors=True)
             self._runtime_dir = None
-        self._auth_token = None
         self._set_status(STATUS_STOPPED)

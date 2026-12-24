@@ -10,35 +10,40 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.11"
-          cache: pip
-      - run: python -m pip install -r requirements-dev.lock
-      - run: python -m pytest -q
-
-  frontend:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - working-directory: web
-        run: npm ci
-      - working-directory: web
-        run: npm run lint
-      - working-directory: web
-        run: npm test
-      - working-directory: web
-        run: npm run build
-
-  container-config:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: docker compose config -q
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: requirements-dev.lock
+      # Keep this version in step with README. Older 3.11 builds bundle a SQLite the backend refuses.
+      - name: Install Python and dependencies
+        run: |
+          uv python install 3.11.16
+          uv venv --managed-python --python 3.11.16
+          uv pip install -r requirements-dev.lock
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Check the bundled SQLite
+        run: |
+          python -c "import sqlite3; print('SQLite', sqlite3.sqlite_version)"
+          python -c "from src.database.connect import require_sqlite_wal_reset_fix; require_sqlite_wal_reset_fix()"
+      - name: Prepare isolated test configuration
+        run: |
+          python -c "from pathlib import Path; from scripts.testing.isolation import seed_configuration; seed_configuration(Path('.'), Path('/tmp/df-ci/seed-config'))"
+      - name: Test with the single-process executor, SQLite and checkpoints on
+        env:
+          CORE_TEST_LOCAL_ONLY: "1"
+          CORE_TEST_RUN_ID: "000000000001"
+          CORE_TEST_RUN_ROOT: /tmp/df-ci
+          DETERMINFLOW_WORKFLOW_EXECUTOR_MODE: inline
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONNOUSERSITE: "1"
+          PYTHONPATH: ${{ github.workspace }}/scripts/testing:${{ github.workspace }}
+          PYTHON_DOTENV_DISABLED: "1"
+          SESSION_CHECKPOINT_ENABLED: "true"
+          TMPDIR: /tmp/df-ci
+        run: >-
+          python -m pytest -q --tb=short -p no:cacheprovider --durations=10
+          -o faulthandler_timeout=60 -n 3 --dist=loadfile

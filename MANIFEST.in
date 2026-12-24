@@ -1,1 +1,2 @@
-recursive-include src *.md
+recursive-include src *.toml *.json *.md *.sql *.sh *.tiktoken
+include INTERFACE-TERMS.md LICENSING.md THIRD_PARTY_NOTICES.md

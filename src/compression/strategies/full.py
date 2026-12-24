@@ -11,27 +11,45 @@ from typing import List, Dict, Any, Optional
 
 from langchain_core.messages import BaseMessage, SystemMessage, AIMessage, HumanMessage, ToolMessage
 
+from src.core.turn_inputs import is_turn_start_message
+
 from ..config import get_compression_config_manager
 from ..utils import estimate_messages_tokens, get_message_role
 from .micro import MicroCompactStrategy
 from src.core.model_manager import DEFAULT_MAX_CONTEXT_TOKENS, get_model_manager
-from src.core.utils import estimate_tokens
+from src.core.task_execution_budget import (
+    is_task_execution_budget_non_retryable_error,
+)
+from src.core.token_count import apply_coefficient, coefficient_for, count_message
+from src.core.utils import message_content_text
 from src.prompts.compressor_prompts import build_compressor_prompt
 
 logger = logging.getLogger(__name__)
+
+# 压缩器沿用会话模型参数，但温度和输出格式固定：摘要需要稳定、纯文本。
+COMPRESSOR_TEMPERATURE = 0.3
+
+
+def build_compressor_model_params(model_params: dict | None) -> dict:
+    """继承会话（节点）模型参数，固定温度并强制文本输出。"""
+    params = dict(model_params or {})
+    params["temperature"] = COMPRESSOR_TEMPERATURE
+    # None 会覆盖 default_params 里的 response_format，保证请求不携带该字段。
+    params["response_format"] = None
+    return params
 
 
 class FullCompactStrategy:
     """
     FullCompact策略实现
-
+    
     设计定位：
     最核心的压缩手段，调用模型生成结构化摘要，替换早期上下文。
     解决问题：上下文总量即将触及窗口上限时，系统性减少占用。
-
+    
     触发条件：
     上下文占用率 > compactionThreshold × modelMaxTokens
-
+    
     执行逻辑：
     1. 完整消息保存（由TranscriptSaver处理）
     2. 划分可压缩区域
@@ -39,24 +57,28 @@ class FullCompactStrategy:
     4. 构建新messages
     5. 后处理（由PostProcessor处理）
     """
-
+    
     def __init__(self):
         self.config_manager = get_compression_config_manager()
         self.model_manager = get_model_manager()
         self.micro_strategy = MicroCompactStrategy()
-
+    
     async def execute(
         self,
         messages: List[BaseMessage],
-        model_override: str | None = None
+        model_override: str | None = None,
+        model_params: dict | None = None,
+        request_fingerprint: str | None = None,
     ) -> List[BaseMessage]:
         """
         执行FullCompact压缩
-
+        
         Args:
             messages: 当前消息列表
             model_override: 模型覆盖
-
+            model_params: 会话（节点）模型参数，压缩器在此基础上固定温度和文本输出
+            request_fingerprint: 会话的网关路由身份
+            
         Returns:
             压缩后的消息列表
         """
@@ -65,12 +87,12 @@ class FullCompactStrategy:
         keep_recent_tokens = full_config.get("keepRecentTokens", 51200)
         max_retry_count = full_config.get("maxRetryCount", 2)
         summary_token_budget = full_config.get("summaryTokenBudget", 4096)
-
+        
         # 划分可压缩区域和最近区域
         compressible_messages, recent_messages = self._split_messages(
-            messages, keep_recent_tokens
+            messages, keep_recent_tokens, model_override
         )
-
+        
         # 如果没有可压缩区域，返回原始消息
         if not compressible_messages:
             logger.info("没有可压缩区域，跳过FullCompact")
@@ -81,39 +103,42 @@ class FullCompactStrategy:
         ):
             logger.info("checkpoint 后没有新的可压缩内容，跳过FullCompact")
             return messages
-
+        
         # 调用模型生成摘要
         summary = await self._generate_summary(
             compressible_messages,
             model_override=model_override,
             max_tokens=summary_token_budget,
-            max_retry_count=max_retry_count
+            max_retry_count=max_retry_count,
+            model_params=model_params,
+            request_fingerprint=request_fingerprint,
         )
-
+        
         if not summary:
             logger.warning("摘要生成失败，返回原始消息")
             return messages
-
+        
         # 构建新messages
         new_messages = self._build_new_messages(
             messages, summary, recent_messages
         )
-
+        
         logger.info(f"FullCompact完成: {len(messages)} -> {len(new_messages)} 条消息")
         return new_messages
-
+    
     def _split_messages(
         self,
         messages: List[BaseMessage],
-        keep_recent_tokens: int
+        keep_recent_tokens: int,
+        model_override: str | None = None,
     ) -> tuple[List[BaseMessage], List[BaseMessage]]:
         """
         划分可压缩区域和最近区域
-
+        
         Args:
             messages: 消息列表
             keep_recent_tokens: 保留最近的token数
-
+            
         Returns:
             (可压缩区域消息, 最近区域消息)
         """
@@ -130,29 +155,23 @@ class FullCompactStrategy:
         checkpoint_index = self._find_latest_checkpoint_index(messages)
         if checkpoint_index is not None:
             start_index = max(start_index, checkpoint_index)
-
-        # 从尾部开始计算token数，找到分割点
+        
+        # 从尾部开始计算token数（含 tool_calls，中位系数），找到分割点
         recent_tokens = 0
         split_index = len(messages)
-
+        coefficient = coefficient_for(model_override)
+        
         for i in range(len(messages) - 1, start_index - 1, -1):
             msg = messages[i]
-            content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            msg_tokens = estimate_tokens(content)
-
-            # 计算tool_calls的token
-            if isinstance(msg, AIMessage) and hasattr(msg, "tool_calls") and msg.tool_calls:
-                for tc in msg.tool_calls:
-                    args_str = str(tc.get("args", ""))
-                    msg_tokens += estimate_tokens(args_str)
-
+            msg_tokens = apply_coefficient(count_message(msg), coefficient)
+            
             if recent_tokens + msg_tokens > keep_recent_tokens:
                 split_index = i + 1
                 break
-
+            
             recent_tokens += msg_tokens
             split_index = i
-
+        
         split_index = max(start_index, split_index)
 
         # 常规 FullCompact 也必须保护最近 N 条工具结果。为保证工具协议和语义完整，
@@ -163,14 +182,14 @@ class FullCompactStrategy:
         )
         if protected_round_start is not None:
             split_index = min(split_index, protected_round_start)
-
+        
         compressible = messages[start_index:split_index]
         recent = messages[split_index:]
-
+        
         logger.debug(f"消息划分: 可压缩区域 {len(compressible)} 条, "
                     f"最近区域 {len(recent)} 条, "
                     f"保留token数 {recent_tokens}")
-
+        
         return compressible, recent
 
     @staticmethod
@@ -210,7 +229,7 @@ class FullCompactStrategy:
         protected_count = min(keep_recent, len(tool_indices))
         first_protected = tool_indices[-protected_count]
         for index in range(first_protected, start_index - 1, -1):
-            if isinstance(messages[index], HumanMessage):
+            if is_turn_start_message(messages[index]):
                 return index
 
         # 没有 HumanMessage 时至少保留发起 tool_calls 的 AIMessage。
@@ -225,23 +244,27 @@ class FullCompactStrategy:
             if any(call.get("id") in protected_ids for call in msg.tool_calls):
                 return index
         return first_protected
-
+    
     async def _generate_summary(
         self,
         messages: List[BaseMessage],
         model_override: str | None = None,
         max_tokens: int = 4096,
-        max_retry_count: int = 2
+        max_retry_count: int = 2,
+        model_params: dict | None = None,
+        request_fingerprint: str | None = None,
     ) -> Optional[str]:
         """
         调用 compressor prompt + LLM 直接生成摘要
-
+        
         Args:
             messages: 可压缩区域的消息
             model_override: 模型覆盖
-            max_tokens: 摘要最大token数
+            max_tokens: 摘要最大token数，作为模型输出上限传入
             max_retry_count: 最大重试次数
-
+            model_params: 会话（节点）模型参数
+            request_fingerprint: 会话的网关路由身份
+            
         Returns:
             生成的摘要文本，失败返回None
         """
@@ -271,24 +294,32 @@ class FullCompactStrategy:
         for attempt in range(max_retry_count + 1):
             try:
                 logger.info(f"调用 compressor LLM 生成摘要 (尝试 {attempt + 1}/{max_retry_count + 1})")
+                
+                llm_kwargs: dict = {
+                    "model_override": model_override,
+                    "streaming": True,
+                    "model_params": build_compressor_model_params(model_params),
+                    "max_tokens": max_tokens,
+                }
+                if request_fingerprint:
+                    llm_kwargs["request_fingerprint"] = request_fingerprint
+                llm = create_llm(**llm_kwargs)
 
-                # 创建 LLM 实例（非流式）
-                llm = create_llm(model_override=model_override, streaming=False)
-
-                # 直接调用 LLM
-                response = await llm.ainvoke(request_messages)
+                text = await self._stream_text(llm, request_messages)
 
                 # 提取摘要
-                summary = self._extract_summary(response.content)
-
+                summary = self._extract_summary(text)
+                
                 if summary:
                     logger.info(f"摘要生成成功，长度: {len(summary)} 字符")
                     return summary
                 else:
                     logger.warning(f"摘要提取失败 (尝试 {attempt + 1})")
-
+                    
             except Exception as e:
                 logger.error(f"摘要生成失败 (尝试 {attempt + 1}): {e}")
+                if is_task_execution_budget_non_retryable_error(e):
+                    raise
                 from ..checker import CompressionStrategy, get_compression_checker
                 if (
                     get_compression_checker().error_check(e, request_messages).strategy
@@ -296,13 +327,21 @@ class FullCompactStrategy:
                 ):
                     logger.error("compressor 上下文超限，不执行 Reactive/Full 递归重试")
                     break
-
+                
                 if attempt < max_retry_count:
                     # 指数退避：1s, 2s, 4s, ...
                     await asyncio.sleep(2 ** attempt)
-
+        
         logger.error(f"摘要生成失败，已重试 {max_retry_count} 次")
         return None
+
+    @staticmethod
+    async def _stream_text(llm, request_messages: list[BaseMessage]) -> str:
+        """流式请求并收集完整可见文本（忽略思考块）。"""
+        parts: list[str] = []
+        async for chunk in llm.astream(request_messages):
+            parts.append(message_content_text(getattr(chunk, "content", "")))
+        return "".join(parts)
 
     def _prepare_compressor_request(
         self,
@@ -322,45 +361,46 @@ class FullCompactStrategy:
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_content),
         ]
-        if estimate_messages_tokens(request_messages) > max_context_tokens:
+        if estimate_messages_tokens(request_messages, model=model_override) > max_context_tokens:
             source_messages = self.micro_strategy.compact_for_request(
                 source_messages,
                 max_context_tokens=max_context_tokens,
+                model=model_override,
             )
             user_content = self._prepare_user_content(source_messages)
             request_messages = [
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=user_content),
             ]
-            if estimate_messages_tokens(request_messages) > max_context_tokens:
+            if estimate_messages_tokens(request_messages, model=model_override) > max_context_tokens:
                 logger.error(
                     "compressor 输入在工具结果裁剪后仍超过模型硬窗口，取消本次摘要"
                 )
                 return None
         return request_messages
-
+    
     def _prepare_user_content(self, messages: List[BaseMessage]) -> str:
         """
         准备发送给模型的用户消息内容
-
+        
         Args:
             messages: 可压缩区域的消息
-
+            
         Returns:
             格式化的用户消息内容
         """
         content_parts = []
-
+        
         for msg in messages:
             role = self._get_message_role(msg)
             msg_content = msg.content if isinstance(msg.content, str) else str(msg.content)
-
+            
             # 添加角色标识
             if role == "user":
                 content_parts.append(f"[用户消息]\n{msg_content}")
             elif role == "assistant":
                 content_parts.append(f"[助手消息]\n{msg_content}")
-
+                
                 # 如果有tool_calls，也包含进去
                 if isinstance(msg, AIMessage) and hasattr(msg, "tool_calls") and msg.tool_calls:
                     for tc in msg.tool_calls:
@@ -374,27 +414,27 @@ class FullCompactStrategy:
                 continue
             else:
                 content_parts.append(f"[{role}]\n{msg_content}")
-
+        
         return "\n\n".join(content_parts)
-
+    
     def _get_message_role(self, msg: BaseMessage) -> str:
         """获取消息角色（委托给公共函数）"""
         return get_message_role(msg)
-
+    
     def _extract_summary(self, content: str) -> Optional[str]:
         """
         从模型响应中提取<summary>内容
-
+        
         Args:
             content: 模型响应内容
-
+            
         Returns:
             提取的摘要内容，失败返回None
         """
         # 使用正则表达式提取<summary>...</summary>
         pattern = r'<summary>(.*?)</summary>'
         match = re.search(pattern, content, re.DOTALL)
-
+        
         if match:
             summary = match.group(1).strip()
             if summary:
@@ -405,18 +445,18 @@ class FullCompactStrategy:
                     summary = summary[:-len("</summary>")].strip()
                 if summary:
                     return summary
-
+        
         # 如果没有找到<summary>标签，尝试提取整个内容
         # 但排除<analysis>部分
         analysis_pattern = r'<analysis>.*?</analysis>'
         content_without_analysis = re.sub(analysis_pattern, '', content, flags=re.DOTALL).strip()
-
+        
         if content_without_analysis:
             logger.warning("未找到<summary>标签，使用去除<analysis>后的内容")
             return content_without_analysis
-
+        
         return None
-
+    
     def _build_new_messages(
         self,
         original_messages: List[BaseMessage],
@@ -425,32 +465,32 @@ class FullCompactStrategy:
     ) -> List[BaseMessage]:
         """
         构建新的消息列表
-
+        
         Args:
             original_messages: 原始消息列表
             summary: 生成的摘要
             recent_messages: 最近区域的消息
-
+            
         Returns:
             新的消息列表
         """
         new_messages = []
-
+        
         # 1. 保留所有 SystemMessage（可能有多个，如注入的边界消息、规则消息等）
         for msg in original_messages:
             if isinstance(msg, SystemMessage):
                 new_messages.append(msg)
-
+        
         # 2. 插入摘要消息
         summary_message = AIMessage(content=f"<summary>\n{summary}\n</summary>")
         new_messages.append(summary_message)
-
+        
         # 3. 保留最近区域的消息（过滤 SystemMessage 避免与步骤 1 重复注入）
         recent_non_system = [m for m in recent_messages if not isinstance(m, SystemMessage)]
         new_messages.extend(recent_non_system)
-
+        
         return new_messages
-
+    
     def get_compression_stats(
         self,
         original_messages: List[BaseMessage],

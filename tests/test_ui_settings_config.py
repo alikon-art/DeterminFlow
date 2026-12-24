@@ -35,43 +35,48 @@ def _run_isolated_config(
     )
 
 
-def test_system_prompt_navigation_setting_defaults_to_hidden(tmp_path: Path) -> None:
+def test_removed_system_prompt_navigation_setting_ignores_existing_values(tmp_path: Path) -> None:
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"system": {"SHOW_SYSTEM_PROMPT_TAB": "true"}}),
+        encoding="utf-8",
+    )
     result = _run_isolated_config(
         tmp_path,
         """
 import json
 from src import config
-item = next(entry for entry in config.CONFIG_ITEMS if entry["key"] == "SHOW_SYSTEM_PROMPT_TAB")
-print(json.dumps({"value": config.SHOW_SYSTEM_PROMPT_TAB, "item": item}))
+key = "SHOW_SYSTEM_PROMPT_TAB"
+print(json.dumps({
+    "read": hasattr(config, key),
+    "listed": any(entry["key"] == key for entry in config.CONFIG_ITEMS),
+    "exposed": key in config.get_all_config(),
+}))
 """,
+        {"SHOW_SYSTEM_PROMPT_TAB": "true"},
     )
 
     assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
-    assert payload["value"] is False
-    assert payload["item"] == {
-        "key": "SHOW_SYSTEM_PROMPT_TAB",
-        "label": "顶部展示系统提示词",
-        "group": "system",
-        "type": "boolean",
-    }
+    assert json.loads(result.stdout) == {"read": False, "listed": False, "exposed": False}
 
 
-def test_system_prompt_navigation_setting_can_be_persisted(tmp_path: Path) -> None:
+def test_removed_system_prompt_navigation_setting_cannot_be_persisted(tmp_path: Path) -> None:
     result = _run_isolated_config(
         tmp_path,
         """
 import json
 from src import config
-updated = config.update_config({"SHOW_SYSTEM_PROMPT_TAB": True}, persist=True)
-stored = json.loads(config.SETTINGS_CONFIG_FILE.read_text(encoding="utf-8"))
-print(json.dumps({"updated": updated["SHOW_SYSTEM_PROMPT_TAB"], "stored": stored["system"]["SHOW_SYSTEM_PROMPT_TAB"]}))
+key = "SHOW_SYSTEM_PROMPT_TAB"
+updated = config.update_config({key: True}, persist=True)
+print(json.dumps({
+    "exposed": key in updated,
+    "read": hasattr(config, key),
+    "file_written": config.SETTINGS_CONFIG_FILE.exists(),
+}))
 """,
     )
 
     assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
-    assert payload == {"updated": True, "stored": "true"}
+    assert json.loads(result.stdout) == {"exposed": False, "read": False, "file_written": False}
 
 
 def test_user_message_injection_setting_defaults_to_enabled(tmp_path: Path) -> None:

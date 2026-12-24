@@ -14,6 +14,17 @@ from .definition import WorkflowDef, WorkflowTask
 logger = logging.getLogger(f"{__package__}.manager")
 
 
+def _read_task_snapshot(path: Path, workflow_id: str) -> WorkflowTask | None:
+    """Only persisted task identities may enter lists; sidecars are not tasks."""
+    if path.suffix != ".json" or path.is_symlink() or not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or data.get("task_id") != path.stem
+            or data.get("workflow_id") != workflow_id):
+        return None
+    return WorkflowTask.from_dict(data)
+
+
 class TaskQueryMixin:
     """提供任务详情、历史列表和节点消息等只读查询。"""
 
@@ -172,9 +183,9 @@ class TaskQueryMixin:
             if task_file.suffix != ".json":
                 continue
             try:
-                task = WorkflowTask.from_dict(
-                    json.loads(task_file.read_text(encoding="utf-8"))
-                )
+                task = _read_task_snapshot(task_file, workflow_id)
+                if task is None:
+                    continue
                 task_data = task.to_dict()
                 if main_session_id and task.main_session_id != main_session_id:
                     continue
@@ -234,9 +245,9 @@ class TaskQueryMixin:
                 if task_file.suffix != ".json":
                     continue
                 try:
-                    task = WorkflowTask.from_dict(
-                        json.loads(task_file.read_text(encoding="utf-8"))
-                    )
+                    task = _read_task_snapshot(task_file, current_workflow_id)
+                    if task is None:
+                        continue
                     task_data = task.to_dict()
                     if main_session_id and task.main_session_id != main_session_id:
                         continue

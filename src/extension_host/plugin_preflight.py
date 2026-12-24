@@ -479,13 +479,6 @@ def validate_plugin_checkout(
                 _resource_source_path(root, path, resource_type)
                 registrar.add_resource_path(resource_type, path)
         _validate_declared_resources(manifest, contributions)
-        for process in manifest.processes:
-            working_directory = (root / process.working_directory).resolve()
-            working_directory.relative_to(root)
-            if not working_directory.is_dir():
-                raise ValueError(
-                    f"Plugin 进程工作目录不存在: {process.working_directory}"
-                )
     except InvalidPluginPackageError:
         raise
     except Exception as exc:

@@ -17,6 +17,9 @@ def test_effective_resource_id_preserves_existing_prefix() -> None:
     assert effective_resource_id("", "legacy-writer") == "legacy-writer"
 
 
+# Each public spelling resolves to its persisted resource kind.
+# Singular/plural entries protect both spellings of the corresponding alias,
+# including legacy bundles and collection names.
 @pytest.mark.parametrize(
     ("declared_kind", "stable_kind"),
     [

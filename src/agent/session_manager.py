@@ -6,10 +6,10 @@
 主/子会话的区别仅在上层控制（工具集、通信工具、通知机制）。
 """
 import asyncio
-from collections import OrderedDict
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from src.config import (
     MAX_SUB_SESSIONS,
@@ -18,65 +18,22 @@ from src.config import (
     SUB_AGENT_MAX_ROUNDS,
 )
 from src.agent.session import AgentSession
+from src.agent.session_history import ForkHistory, record_high_water
 from src.agent.session_catalog import SessionCatalog
+from src.agent.session_errors import workflow_agent_failure_error
 from src.agent.session_lifecycle import SessionLifecycleMixin
+from src.agent.session_storage import SessionStorageMixin
+from src.agent.session_meta import SessionMetaMixin
+from src.agent.checkpoint_runtime import CheckpointRuntimeMixin
+from src.agent.checkpoint_branch_runtime import CheckpointBranchRuntimeMixin
+from src.agent.session_notification import NotificationBroadcaster
+from src.agent.session_manager_prompts import SessionManagerPromptMixin
+from src.agent.session_manager_workflow import SessionManagerWorkflowMixin
+from src.agent.session_manager_routing import SessionManagerRoutingMixin
 from src.core.change_broadcaster import ChangeBroadcaster
 from langgraph.errors import GraphRecursionError
 
-from src.core.utils import is_visible_to_frontend
-from src.extension_api import PromptContextRequest
-
 logger = logging.getLogger(__name__)
-
-_AGENT_FAILURE_MESSAGE_LIMIT = 4000
-_AGENT_FAILURE_FALLBACK = "Agent 执行异常结束（可能是达到轮次上限）"
-
-
-def workflow_agent_failure_error(
-    *,
-    session_status: str,
-    exception: BaseException | None = None,
-) -> str:
-    if isinstance(exception, asyncio.CancelledError):
-        return "Agent 执行被取消"
-    if isinstance(exception, GraphRecursionError):
-        return _AGENT_FAILURE_FALLBACK
-    if exception is not None:
-        text = str(exception).strip()
-        if text:
-            return text[:_AGENT_FAILURE_MESSAGE_LIMIT]
-    if session_status == "error":
-        return _AGENT_FAILURE_FALLBACK
-    return f"Agent 执行被中断（状态: {session_status})"
-
-
-class NotificationBroadcaster:
-    """通知广播器：将通知 fan-out 到所有订阅者。
-
-    替代单一 asyncio.Queue，解决 Chat WS 和 Events WS
-    两个消费者竞争同一队列导致通知丢失的问题。
-    """
-
-    def __init__(self):
-        self._subscribers: set[asyncio.Queue] = set()
-
-    def subscribe(self) -> asyncio.Queue:
-        """注册一个新订阅者，返回其专属队列。"""
-        q: asyncio.Queue = asyncio.Queue()
-        self._subscribers.add(q)
-        return q
-
-    def unsubscribe(self, q: asyncio.Queue):
-        """取消订阅。"""
-        self._subscribers.discard(q)
-
-    async def put(self, notification: dict):
-        """广播通知到所有订阅者。"""
-        for q in self._subscribers:
-            try:
-                q.put_nowait(notification)
-            except asyncio.QueueFull:
-                logger.warning("通知队列已满，丢弃通知")
 
 
 def _try_emit_event(event: dict):
@@ -92,7 +49,24 @@ def _try_emit_event(event: dict):
         logger.debug("事件推送失败", exc_info=True)
 
 
-class SessionManager(SessionLifecycleMixin):
+def _native_reasoning_overrides(model_id: str, effort: str, capabilities: dict) -> dict:
+    """校验显式档位并生成会话参数覆盖。"""
+    aliases = (capabilities.get("reasoning_control") or {}).get("aliases", {})
+    effort = aliases.get(effort, effort)
+    if effort not in capabilities["reasoning_efforts"]:
+        raise ValueError(f"模型 {model_id} 不支持推理强度 {effort}")
+
+    overrides = {"reasoning_effort": effort, "thinking_enabled": True}
+    if capabilities.get("provider_type") == "qwen":
+        # Null clears an inherited budget when merging model parameters.
+        overrides["thinking_budget"] = None
+    return overrides
+
+
+class SessionManager(SessionManagerPromptMixin, SessionManagerWorkflowMixin,
+                     SessionManagerRoutingMixin, CheckpointBranchRuntimeMixin,
+                     CheckpointRuntimeMixin, SessionStorageMixin, SessionMetaMixin,
+                     SessionLifecycleMixin):
     """多会话管理器。
 
     职责：
@@ -105,6 +79,11 @@ class SessionManager(SessionLifecycleMixin):
     不再承担 Graph 执行和消息累积的职责，这些已下沉到 AgentSession。
     """
 
+    @property
+    def main_session_id(self) -> None:
+        """Legacy compatibility field. Session selection lives with the caller."""
+        return None
+
     def __init__(
         self,
         cold_cache_max_entries: int | None = None,
@@ -113,6 +92,9 @@ class SessionManager(SessionLifecycleMixin):
         self.sessions: dict[str, AgentSession] = {}
         self._session_catalog = SessionCatalog()
         self._cold_session_lru: OrderedDict[str, None] = OrderedDict()
+        self._runtime_attach_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._runtime_shutting_down = False
+        self._storage_hold: set[str] = set()
         self._preserve_external_workflow_runtime = False
         self._cold_cache_max_entries = max(
             1,
@@ -126,7 +108,6 @@ class SessionManager(SessionLifecycleMixin):
             if history_max_entries is not None
             else SESSION_HISTORY_MAX_ENTRIES,
         )
-        self.main_session_id: str | None = None
         self.notification_queue: asyncio.Queue = asyncio.Queue()  # 兼容旧接口（已被 broadcaster 取代）
         self.notification_broadcaster: NotificationBroadcaster = NotificationBroadcaster()
         self._session_changes = ChangeBroadcaster()
@@ -136,6 +117,9 @@ class SessionManager(SessionLifecycleMixin):
         self._workspace_manager = None
         # 审批管理器（延迟初始化，在 web_server lifespan 中设置）
         self._approval_manager = None
+        # 用户输入请求管理器（默认自带实例，支持 web_server 注入共享实例）
+        from src.core.user_input_manager import UserInputManager
+        self._user_input_manager = UserInputManager(session_manager=self)
         # Workflow 管理器（延迟初始化，用于 workflow 工具注入）
         self._workflow_manager = None
         self._extension_manager = None
@@ -145,6 +129,7 @@ class SessionManager(SessionLifecycleMixin):
         self,
         workspace_manager=None,
         approval_manager=None,
+        user_input_manager=None,
         mcp_client=None,
         workflow_manager=None,
         cron_scheduler=None,
@@ -157,6 +142,10 @@ class SessionManager(SessionLifecycleMixin):
             self._workspace_manager = workspace_manager
         if approval_manager is not None:
             self._approval_manager = approval_manager
+        if user_input_manager is not None:
+            self._user_input_manager = user_input_manager
+            if hasattr(user_input_manager, "bind_session_manager"):
+                user_input_manager.bind_session_manager(self)
         if mcp_client is not None:
             self._mcp_client = mcp_client
         if workflow_manager is not None:
@@ -169,6 +158,11 @@ class SessionManager(SessionLifecycleMixin):
             self._extension_manager = extension_manager
         if agent_config_manager is not None:
             self._agent_config_manager = agent_config_manager
+
+    @property
+    def user_input_manager(self):
+        """获取用户输入请求管理器。"""
+        return self._user_input_manager
 
     @property
     def cron_scheduler(self):
@@ -193,115 +187,115 @@ class SessionManager(SessionLifecycleMixin):
         self._prompt_builder = prompt_builder
         self._tool_assembler = tool_assembler
 
-    def get_effective_agent_definition(
+    async def create_main_session(
         self,
-        agent_type: str,
+        llm_client=None,
+        agent_type: str = "main",
+        workspace_path: str | None = None,
         *,
-        model_override: str | None = None,
-        model_params_override: dict | None = None,
-    ) -> dict | None:
-        """Return the current execution identity through public dependencies."""
-        builder = getattr(self, "_prompt_builder", None)
-        prompt_manager = getattr(builder, "prompt_manager", None)
-        if prompt_manager is None:
-            raise RuntimeError(
-                "SessionManager 缺少进程级 layered PromptManager；"
-                "拒绝生成 Workflow Agent 运行身份"
-            )
-        from src.workflow.runtime import build_effective_agent_definition
-
-        return build_effective_agent_definition(
-            agent_type,
-            prompt_manager=prompt_manager,
-            prompt_builder=builder,
-            model_override=model_override,
-            model_params_override=model_params_override,
-        )
-
-    def verify_effective_agent_definition(
-        self,
-        agent_type: str,
-        *,
-        expected_sha256: str,
-        model_override: str | None = None,
-        model_params_override: dict | None = None,
-    ) -> None:
-        """Fail closed when Agent prompt/model semantics changed after Task creation."""
-        from src.workflow.runtime import effective_agent_definition_sha256
-
-        current = self.get_effective_agent_definition(
-            agent_type,
-            model_override=model_override,
-            model_params_override=model_params_override,
-        )
-        if current is None:
-            raise RuntimeError(f"Workflow Agent 定义不存在: {agent_type}")
-        actual_sha256 = effective_agent_definition_sha256(current)
-        if actual_sha256 != expected_sha256:
-            raise RuntimeError(
-                "Workflow Agent 运行身份已漂移，拒绝启动新 session: "
-                f"agent_type={agent_type}, expected={expected_sha256}, "
-                f"actual={actual_sha256}"
-            )
-
-    # ============================================================
-    # Sub Session 创建（预编译 Graph + 自动发首条消息）
-    # ============================================================
-
-    async def _build_extension_prompt_context(
-        self,
-        agent_type: str,
-        agent_def,
-        *,
-        session_type: str = "main",
-        workflow_id: str = "",
-    ) -> str:
-        """Collect optional prompt fragments without knowing extension implementations."""
-        if self._extension_manager is None:
-            return ""
-        return await self._extension_manager.build_prompt_context(PromptContextRequest(
-            agent_type=agent_type,
-            agent_definition=agent_def,
-            session_type=session_type,
-            workflow_id=workflow_id,
-        ))
-
-    async def create_main_session(self, llm_client=None, agent_type: str = "main") -> dict:
+        model_id: str | None = None,
+        reasoning_effort: str | None = None,
+        fork_history: ForkHistory | None = None,
+        session_id: str | None = None,
+        title: str | None = None,
+        project_id: str | None = None,
+        origin_session_id: str | None = None,
+        origin_depth: int = 0,
+        workspace_mode: str | None = None,
+        worktree: dict[str, str] | None = None,
+        clean_consumer_context: bool = False,
+    ) -> dict:
         """创建新的主会话（用于前端主动创建新会话）。
 
-        支持指定任意 agent_type（如 "coder"、"researcher" 等），
+        支持指定任意 agent_type（如 "main"、"subagent" 等），
         非 main 类型使用 subagent 路径构建提示词和工具集。
 
         多 main 并存：旧主会话不会被停止，新老 main 同时运行。
         通过 PromptBuilder + ToolAssembler 统一流程。
         """
+        self._refresh_agent_definitions_for_new_session()
         from src.agent.definition import get_agent_definition
 
         agent_def = get_agent_definition(agent_type)
 
         # 每个新 Main 都按当前配置创建模型，避免复用服务启动时的旧 Provider。
         from src.core.llm_client import create_startup_llm
-        model = agent_def.model if agent_def else None
-        agent_params = agent_def.model_params if agent_def else None
-        llm_client = create_startup_llm(
-            model_override=model,
-            streaming=True,
-            model_params=agent_params,
-        )
+        from src.core.model_manager import get_model_manager
+        from src.session_runtime.model_resolution import ModelRuntimeConfigurationError, resolve_runtime_kind
+
+        if fork_history is not None:
+            model = model_id
+            model_params = fork_history.model_params
+        else:
+            model = model_id if model_id is not None else (agent_def.model if agent_def else None)
+            model_params = agent_def.model_params if agent_def else None
+        model_manager = get_model_manager() if model_id is not None or reasoning_effort is not None else None
+        try:
+            runtime_kind = resolve_runtime_kind(model, model_manager=model_manager)
+        except ModelRuntimeConfigurationError as exc:
+            return {"success": False, "session_id": "", "error": "invalid_model_configuration", "message": str(exc)}
+        if model_id is not None and model_id not in model_manager.get_all_models():
+            return {"success": False, "session_id": "", "message": f"模型未配置: {model_id}"}
+
+        if fork_history is None and (model_id is not None or reasoning_effort is not None):
+            # Null leaves effort to the chosen runtime's defaults and keeps that choice on restore.
+            model_params = {**(model_params or {}), "reasoning_effort": reasoning_effort}
+            if reasoning_effort is not None and runtime_kind == "native":
+                from src.core.llm_client import _resolve_model_override
+
+                try:
+                    effective_model = _resolve_model_override(model, model_manager)
+                    capabilities = model_manager.get_model_capabilities(effective_model)
+                    model_params.update(_native_reasoning_overrides(effective_model, reasoning_effort, capabilities))
+                except ValueError as exc:
+                    return {"success": False, "session_id": "", "message": str(exc)}
+
+        if runtime_kind != "native":
+            rejection = self._reject_cli_runtime(
+                session_type="main", runtime_scope="interactive", model_id=model, runtime_kind=runtime_kind,
+            )
+            if rejection is not None:
+                return rejection
+            llm_client = None
+        else:
+            llm_client = create_startup_llm(
+                model_override=model,
+                streaming=True,
+                model_params=model_params,
+            )
 
         # 1. 创建 session（自动生成 UUID）
         new_session = AgentSession(
+            session_id=session_id,
             session_type="main",
             agent_type=agent_type,
-            model_params=agent_params,
+            model_params=model_params,
+            task_description=fork_history.title if fork_history is not None else "",
+            runtime_scope="interactive" if fork_history is not None else None,
         )
+        if isinstance(title, str) and title.strip():
+            new_session.custom_title = title.strip()[:100]
+        if isinstance(project_id, str) and project_id:
+            new_session.project_id = project_id
+        if isinstance(origin_session_id, str) and origin_session_id:
+            new_session.origin_session_id = origin_session_id
+        if isinstance(origin_depth, int) and not isinstance(origin_depth, bool) and origin_depth > 0:
+            new_session.origin_depth = origin_depth
+        if workspace_mode in {"shared", "worktree"}:
+            new_session.workspace_mode = workspace_mode
+        if isinstance(worktree, dict):
+            from src.agent.session_catalog import normalize_worktree_data
+            new_session.worktree = normalize_worktree_data(worktree)
 
         # 只记录用户或 Agent 明确选择的模型。null 表示调用时跟随当前默认模型，
         # 避免把 Provider 尚未确认时的临时回退固化给后续 Sub Session。
         new_session.model_id = model
 
         # 2. 分配 workspace（必须在 prompt 构建前，因为 session_meta 需要 workspace_path）
-        if self._workspace_manager:
+        # A project folder is used as is; otherwise the session gets its own managed folder.
+        if workspace_path:
+            new_session.workspace_path = workspace_path
+        elif self._workspace_manager and fork_history is None:
             ws_path = self._workspace_manager.create_workspace(new_session.session_id)
             new_session.workspace_path = str(ws_path)
 
@@ -311,6 +305,8 @@ class SessionManager(SessionLifecycleMixin):
             logger.warning(f"未知 agent_type: {agent_type}，回退到 default")
             from src.agent.definition import get_default_agent_definition
             agent_def = get_default_agent_definition()
+        else:
+            self._remember_new_session_max_turns(new_session, agent_def)
         prompt_template = agent_def.prompt_template if agent_def else "subagent"
 
         # 2. 收集可选扩展提供的 Prompt 上下文（仅 main 模板代理）
@@ -322,38 +318,97 @@ class SessionManager(SessionLifecycleMixin):
         builder = getattr(self, '_prompt_builder', None)
         if builder:
             if prompt_template == "main":
-                new_session.system_prompt = builder.build(agent_type, session=new_session,
-                                                          is_workflow=False, extension_context=extension_context)
+                new_session.system_prompt = builder.build(
+                    agent_type,
+                    session=new_session,
+                    session_type="main",
+                    is_workflow=False,
+                    extension_context=extension_context,
+                )
             else:
                 combined_append = agent_def.system_prompt_template if agent_def else ""
                 new_session.system_prompt = builder.build(
-                    agent_type, session=new_session,
+                    agent_type,
+                    session=new_session,
+                    session_type="main",
                     custom_append=combined_append,
                     is_workflow=False,
                 )
         else:
             new_session.system_prompt = self._build_main_prompt_fallback(new_session)
 
-        # 4. 注册 session
-        self.register_main(new_session)
+        # 4. 原生会话沿用原注册时点，委托会话在挂接成功后发布。
+        if runtime_kind == "native" and fork_history is None:
+            self.register_main(new_session)
 
         # 5. 构建工具并初始化 Graph（assembler 内部根据 prompt_template 路由）
         assembler = getattr(self, '_tool_assembler', None)
         if assembler:
             if prompt_template == "main":
-                tools = assembler.build(agent_type, llm_client=llm_client)
+                tools = assembler.build(
+                    agent_type,
+                    session_type="main",
+                    llm_client=llm_client,
+                    agent_definition=agent_def,
+                    session=new_session if runtime_kind == "native" else None,
+                )
             else:
                 tools = assembler.build(
                     agent_type,
+                    session_type="main",
                     agent_definition=agent_def,
                     workspace_path=new_session.workspace_path or "",
+                    session=new_session if runtime_kind == "native" else None,
                 )
         else:
             tools = []
 
-        # 6. Graph 初始化
-        new_session.setup_graph(llm=llm_client, tools=tools)
-        new_session.start_consumer()
+        # 6. Graph 初始化（CLI 委托运行时则挂接运行时，不编译原生 Graph）
+        if runtime_kind != "native":
+            from src.cli_agent.session_factory import attach_session_runtime
+            from src.extension_api import CliRuntimeError
+            from src.session_runtime.errors import session_runtime_failure
+
+            try:
+                await attach_session_runtime(
+                    self, new_session, agent_def=agent_def, runtime_kind=runtime_kind, model_id=model,
+                    model_params=model_params, tools=tools,
+                )
+            except CliRuntimeError as exc:
+                return session_runtime_failure(exc, creating=True)
+            self.register_main(new_session)
+        else:
+            new_session.setup_graph(llm=llm_client, tools=tools)
+        if fork_history is not None:
+            from src.agent.session_final_save import drain_disk_save
+            from src.cli_agent.session_factory import discard_unpublished_session
+            try:
+                new_session.forked_from = fork_history.source
+                new_session.record = fork_history.record
+                new_session._msg_counter = record_high_water(new_session.record)
+                new_session._restore_lc_from_record()
+                new_session._sync_context_snapshot(force=True)
+                await drain_disk_save(asyncio.create_task(new_session.async_save(force=True, strict=True)))
+            except asyncio.CancelledError:
+                discard_unpublished_session(new_session)
+                raise
+            except Exception as error:
+                from src.agent.checkpoint_branches import branch_error
+                discard_unpublished_session(new_session)
+                raise branch_error("分叉会话保存失败", code="checkpoint_branch_create_failed", status_code=503) from error
+            self.register_runtime_session(new_session)
+        elif (
+            new_session.project_id
+            or new_session.origin_session_id
+            or new_session.custom_title
+            or new_session.workspace_mode
+        ):
+            await new_session.async_save(force=True)
+            self._session_catalog.upsert_session(new_session)
+        if clean_consumer_context:
+            new_session.start_consumer(clean_context=True)
+        else:
+            new_session.start_consumer()
 
         logger.info(f"新主会话 {new_session.session_id} 已创建 (agent_type={agent_type})")
         _try_emit_event({
@@ -382,26 +437,36 @@ class SessionManager(SessionLifecycleMixin):
         session = self.get_session(session_id)
         if session is None:
             return {"success": False, "message": f"未找到会话 {session_id}"}
+        from src.session_runtime.availability import operation_failure
+        failure = operation_failure(session, "CLI 会话尚未挂接，无法切换模型")
+        if failure is not None:
+            return failure
         if session.session_type != "main" or session.runtime_scope != "interactive":
             return {"success": False, "message": "仅支持切换交互 Main 会话的模型"}
 
-        from src.core.model_manager import get_model_manager
         from src.core.llm_client import create_startup_llm
+        from src.core.model_manager import get_model_manager
+        from src.session_runtime.model_resolution import ModelRuntimeConfigurationError, resolve_runtime_kind
 
         model_manager = get_model_manager()
+        try:
+            runtime_kind = resolve_runtime_kind(model_id, model_manager=model_manager)
+        except ModelRuntimeConfigurationError as exc:
+            return {"success": False, "error": "invalid_model_configuration", "message": str(exc)}
         if model_id not in model_manager.get_all_models():
             return {"success": False, "message": f"模型未配置: {model_id}"}
+        if session.runtime_kind != "native" or runtime_kind != "native":
+            return {"success": False, "message": "CLI 委托运行时与原生运行时之间不能切换模型，请新建会话"}
+        reasoning_overrides = {}
+        if reasoning_effort is not None:
+            capabilities = model_manager.get_model_capabilities(model_id)
+            try:
+                reasoning_overrides = _native_reasoning_overrides(model_id, reasoning_effort, capabilities)
+            except ValueError as exc:
+                return {"success": False, "message": str(exc)}
+            reasoning_effort = reasoning_overrides["reasoning_effort"]
 
-        supported_efforts = model_manager.get_model_capabilities(model_id)[
-            "reasoning_efforts"
-        ]
-        if reasoning_effort is not None and reasoning_effort not in supported_efforts:
-            return {
-                "success": False,
-                "message": f"模型 {model_id} 不支持推理强度 {reasoning_effort}",
-            }
-
-        async with session._invoke_lock:
+        async with session._invocation_lock_scope():
             if session.invocation_active:
                 return {"success": False, "message": "会话正在生成中，请稍后切换模型"}
 
@@ -409,8 +474,7 @@ class SessionManager(SessionLifecycleMixin):
             if reasoning_effort is None:
                 model_params.pop("reasoning_effort", None)
             else:
-                model_params["reasoning_effort"] = reasoning_effort
-                model_params["thinking_enabled"] = True
+                model_params.update(reasoning_overrides)
 
             llm = create_startup_llm(
                 model_override=model_id,
@@ -451,206 +515,11 @@ class SessionManager(SessionLifecycleMixin):
             "model_params": model_params,
         }
 
-    async def init_workflow_main(
-        self,
-        llm_client,
-        workflow_id: str,
-        task_description: str = "",
-        task_id: str | None = None,
-    ) -> "AgentSession":
-        """创建 workflow main session（供 engine.py 调用）。
-
-        Chat main 和 workflow main 走同一流程，差异由 PromptBuilder 的
-        is_workflow 参数和 ToolAssembler 的 agent_type="main" 自动处理。
-
-        Returns:
-            已初始化 Graph 并启动 consumer 的 AgentSession（未注册到 sessions dict）
-        """
-        from src.agent.session import AgentSession
-
-        # 1. 创建 session
-        session = AgentSession(
-            session_type="main", agent_type="main",
-            task_description=task_description or f"Workflow: {workflow_id}",
-            workflow_id=workflow_id,
-            task_id=task_id,
-            runtime_scope="workflow",
-        )
-
-        # 2. 设置 workspace_path（共享 workflow workspace: data/workspaces/{workflow_id}/）
-        if self._workspace_manager:
-            ws_path = self._workspace_manager.create_workflow_workspace(workflow_id)
-            session.workspace_path = str(ws_path)
-
-        # 3. 收集扩展 Prompt 上下文
-        agent_type = session.agent_type
-        from src.agent.definition import get_agent_definition
-        agent_def = get_agent_definition(agent_type)
-        extension_context = await self._build_extension_prompt_context(
-            agent_type,
-            agent_def,
-            session_type="workflow-main",
-            workflow_id=workflow_id,
-        )
-
-        # 4. 构建提示词（is_workflow=True，workflow_only sections 自动生效）
-        builder = getattr(self, '_prompt_builder', None)
-        if builder:
-            session.system_prompt = builder.build(agent_type, session=session, is_workflow=True,
-                                                   extension_context=extension_context)
-
-        # 5. 构建工具
-        assembler = getattr(self, '_tool_assembler', None)
-        wf_mgr = getattr(self, '_workflow_manager', None)
-        tools = assembler.build(agent_type, is_workflow=True) if assembler else []
-
-        # 6. 初始化 Graph
-        session.setup_graph(llm=llm_client, tools=tools)
-        session.start_consumer()
-        session._default_event_callback = self._make_event_callback(session.session_id)
-
-        logger.info(f"Workflow main 已创建: {session.session_id} (workflow={workflow_id})")
-        return session
-
-    async def init_workflow_main_for_pre_start(
-        self,
-        llm_client,
-        workflow_id: str,
-        task_id: str,
-        definition: "WorkflowDef",
-        parameter_values: dict[str, str],
-    ) -> "AgentSession":
-        """为预启动模式创建 workflow main session。
-
-        与 init_workflow_main 的区别：
-        - 注入完整的 workflow 上下文（通过 prompts_config.json workflow_only sections 管理）
-        - 设置 task_id 到 session 上下文
-        - 提前创建工作区目录
-        """
-        from src.agent.session import AgentSession
-
-        # 1. 创建 session
-        session = AgentSession(
-            session_type="main", agent_type="main",
-            task_description=f"Workflow: {workflow_id} (pre-start)",
-            workflow_id=workflow_id,
-            task_id=task_id,
-        )
-
-        # 2. 设置 workspace_path（共享 workflow workspace: data/workspaces/{workflow_id}/）
-        if self._workspace_manager:
-            ws_path = self._workspace_manager.create_workflow_workspace(workflow_id)
-            session.workspace_path = str(ws_path)
-
-        # 3. 收集扩展 Prompt 上下文
-        agent_type = session.agent_type
-        from src.agent.definition import get_agent_definition
-        agent_def = get_agent_definition(agent_type)
-        extension_context = await self._build_extension_prompt_context(
-            agent_type,
-            agent_def,
-            session_type="workflow-main",
-            workflow_id=workflow_id,
-        )
-
-        # 4. 构建系统提示词（is_workflow=True，workflow 上下文通过 prompts_config.json 管理）
-        builder = getattr(self, '_prompt_builder', None)
-        if builder:
-            session.system_prompt = builder.build(
-                agent_type, session=session, is_workflow=True,
-                extension_context=extension_context,
-                workflow_definition=definition,
-            )
-        else:
-            from src.workflow.prompt_injector import (
-                build_workflow_overview,
-                build_workflow_structure,
-                build_workflow_definition_json,
-            )
-            fallback = self._build_main_prompt_fallback(session)
-            fallback += "\n\n" + build_workflow_overview(definition)
-            fallback += "\n\n" + build_workflow_structure(definition)
-            fallback += "\n\n" + build_workflow_definition_json(definition)
-            session.system_prompt = fallback
-
-        # 5. 构建工具（is_workflow=True 自动注入 workflow 工具）
-        assembler = getattr(self, '_tool_assembler', None)
-        tools = assembler.build(agent_type, is_workflow=True) if assembler else []
-
-        # 6. 初始化 Graph
-        session.setup_graph(llm=llm_client, tools=tools)
-        session.start_consumer()
-        session._default_event_callback = self._make_event_callback(session.session_id)
-
-        logger.info(f"Workflow main (pre-start) 已创建: {session.session_id}")
-        return session
-
-    def _build_main_prompt_fallback(self, session: "AgentSession") -> str:
-        """Fallback：没有 PromptBuilder 时手动构建 main prompt。"""
-        from src.prompts import create_orchestrator
-        from src.prompts.manager import PromptManager
-        prompt_mgr = PromptManager()
-        skill_mgr = getattr(self, '_skill_manager', None)
-        rule_mgr = getattr(self, '_rule_manager', None)
-        orche = create_orchestrator(
-            prompt_manager=prompt_mgr,
-            skill_manager=skill_mgr,
-            rule_manager=rule_mgr,
-        )
-        prompt = orche.build_effective_prompt(
-            agent_type="main",
-            skills_mode="auto_inject",
-            include_rules=True,
-        )
-        from src.prompts.placeholders import build_session_meta_text, render_prompt_template
-        return render_prompt_template(prompt, {"session_meta": build_session_meta_text(session)})
-
-    def _build_sub_prompt_fallback(self, session, agent_def, agent_type, combined_append,
-                                    is_workflow_node, upstream_summary):
-        """Fallback：没有 PromptBuilder 时手动构建 sub prompt。"""
-        from src.prompts import create_orchestrator
-        from src.prompts.manager import PromptManager
-        prompt_mgr = PromptManager()
-        prompt_template = agent_def.prompt_template if agent_def else "subagent"
-
-        if prompt_template == "compressor":
-            from src.prompts.compressor_prompts import build_compressor_prompt
-            config_sections = prompt_mgr.get_sections("compressor")
-            return build_compressor_prompt(config_sections)
-
-        skill_mgr = getattr(self, '_skill_manager', None)
-        rule_mgr = getattr(self, '_rule_manager', None)
-        orche = create_orchestrator(
-            prompt_manager=prompt_mgr,
-            skill_manager=skill_mgr,
-            rule_manager=rule_mgr,
-        )
-        extra_tool_names = agent_def.tools if agent_def.tools and agent_def.tools != ["*"] else None
-        prompt = orche.build_sub_agent_prompt(
-            custom_append=combined_append,
-            agent_type=agent_type,
-            include_skills=(agent_def.include_skills if agent_def else True),
-            skills_mode="discovery",
-            include_rules=(agent_def.include_rules if agent_def else True),
-            is_workflow_node=is_workflow_node,
-            upstream_summary=upstream_summary,
-            prompt_template=prompt_template,
-            extra_tool_names=extra_tool_names,
-        )
-        from src.prompts.placeholders import build_session_meta_text, render_prompt_template
-        return render_prompt_template(prompt, {"session_meta": build_session_meta_text(session)})
-
-    async def _notify_session_end(self, session: "AgentSession"):
-        """Notify optional extensions after a session ends."""
-        from src.memory.hooks import note_session_end
-
-        await note_session_end(session)
-        if self._extension_manager is not None:
-            await self._extension_manager.notify_session_end(session)
-
     async def create_sub_session(self, task_description: str, custom_prompt: str = "",
-                                  llm_client=None, agent_type: str = "default", model_override: str | None = None,
-                                  model_params_override: dict | None = None,
+                                  llm_client=None, agent_type: str = "subagent", model_override: str | None = None,
+                                  title: str | None = None,
+                                  reasoning_effort: str | None = None,
+                                  validate_model_override: bool = False,
                                   workspace_path: str | None = None, is_workflow_node: bool = False,
                                   on_node_complete=None, parent_id: str | None = None,
                                   workflow_id: str | None = None,
@@ -659,19 +528,67 @@ class SessionManager(SessionLifecycleMixin):
                                   node_id: str = "",
                                   auto_flow: bool = False,
                                   enable_complete_node_task: bool = True,
+                                  disable_compression: bool = False,
                                   on_auto_complete=None,
                                   template_vars: dict[str, str] | None = None,
                                   on_reject_upstream=None,
-                                  input_snapshot: dict | None = None) -> dict:
+                                  input_snapshot: dict | None = None,
+                                  moderation_recovery: dict | None = None,
+                                  resume_session_id: str | None = None,
+                                  checkpoint_kind: str | None = None,
+                                  checkpoint_source_job_id: str | None = None,
+                                  checkpoint_source_job_state: dict | None = None,
+                                  checkpoint_recipient: dict | None = None) -> dict:
+        from src.agent.session_checkpoint import checkpoint_preflight, CHECKPOINT_KINDS
+        if checkpoint_kind is not None and checkpoint_kind not in CHECKPOINT_KINDS:
+            raise ValueError("未知的会话检查点类型")
+        await checkpoint_preflight(kind="workflow" if is_workflow_node or workflow_id else checkpoint_kind)
         active_count = self.get_active_sub_count()
         if active_count >= MAX_SUB_SESSIONS:
             return {"success": False, "session_id": "", "message": f"已达到最大并发 sub session 数量 ({MAX_SUB_SESSIONS})"}
 
+        self._refresh_agent_definitions_for_new_session()
         from src.agent.definition import get_agent_definition, get_default_agent_definition
         agent_def = get_agent_definition(agent_type)
         if agent_def is None:
-            logger.warning(f"未知 agent_type: {agent_type}，回退到 default")
+            logger.warning(f"未知 agent_type: {agent_type}，回退到默认子智能体")
             agent_def = get_default_agent_definition()
+        if agent_def is None:
+            return {"success": False, "session_id": "", "error": "default_agent_unavailable",
+                    "message": "默认子智能体未配置（subagent 或 default）"}
+        if not resume_session_id:
+            agent_type = agent_def.agent_type
+
+        # 显式模型/思考档位校验（与 /api/models/all 同源）
+        reasoning_overrides: dict = {}
+        if not resume_session_id and (validate_model_override or reasoning_effort is not None):
+            from src.session_runtime.availability import registry_for_manager, validate_runtime_model_selection
+            validation_error, reasoning_overrides = validate_runtime_model_selection(
+                model_override,
+                reasoning_effort,
+                fallback_model_id=self._resolve_sub_model(None, agent_def, parent_id),
+                registry=registry_for_manager(self),
+            )
+            if validation_error is not None:
+                return {**validation_error, "session_id": ""}
+
+        # CLI 委托运行时资格门禁：在创建会话与 workspace 之前 fail-closed。
+        from src.session_runtime.model_resolution import ModelRuntimeConfigurationError, resolve_runtime_kind
+        planned_model = None
+        if not resume_session_id:
+            planned_model = self._resolve_sub_model(model_override, agent_def, parent_id)
+        try:
+            runtime_kind = resolve_runtime_kind(planned_model)
+        except ModelRuntimeConfigurationError as exc:
+            return {"success": False, "session_id": "", "error": "invalid_model_configuration", "message": str(exc)}
+        if runtime_kind != "native":
+            rejection = self._reject_cli_runtime(
+                session_type="sub", runtime_scope="workflow" if (is_workflow_node or workflow_id) else "interactive",
+                model_id=planned_model, runtime_kind=runtime_kind,
+                is_workflow_node=is_workflow_node, checkpoint_kind=checkpoint_kind,
+            )
+            if rejection is not None:
+                return rejection
 
         # 构建 custom_append（合并 agent 模板 + 调用方自定义）
         combined_append = ""
@@ -683,12 +600,45 @@ class SessionManager(SessionLifecycleMixin):
             combined_append += custom_prompt
 
         # 1. 创建 session
-        session = AgentSession(
-            session_type="sub", parent_id=parent_id or self.main_session_id,
+        session = self.get_session(resume_session_id) if resume_session_id else None
+        if resume_session_id:
+            if session is None or not session.session_checkpoint:
+                return {"success": False, "message": "原会话检查点不存在"}
+            if (session.workflow_id, session.task_id, session.node_id) != (workflow_id, task_id, node_id):
+                return {"success": False, "message": "检查点会话与所属节点不匹配"}
+            if session.invocation_active:
+                return {"success": False, "message": "检查点会话正在执行"}
+            snapshot = await session.refresh_checkpoint_projection()
+            from src.agent.checkpoint_turns import native_turn_complete
+            if snapshot is None or (not snapshot.next and not native_turn_complete(session, snapshot)):
+                return {"success": False, "error": "checkpoint_resume_required", "session_id": session.session_id,
+                        "message": "原会话仍在等待工具结果或审批，不能重交完成结果"}
+        session = session or AgentSession(
+            session_type="sub", parent_id=parent_id,
             task_description=task_description, system_prompt="",  # prompt 由 builder 后续设置
             agent_type=agent_type, workflow_id=workflow_id, task_id=task_id,
         )
+        if not resume_session_id and isinstance(title, str):
+            cleaned_title = title.strip()
+            if cleaned_title:
+                session.custom_title = cleaned_title[:100]
+        if checkpoint_kind is not None:
+            session._checkpoint_kind = checkpoint_kind
+        if checkpoint_source_job_id:
+            from src.agent.session_checkpoint import checkpoint_enabled
+            from uuid import uuid4
+            if checkpoint_kind != "cron":
+                raise ValueError("Cron 来源引用只能用于定时任务入口")
+            if checkpoint_enabled(session):
+                session._checkpoint_cron_source = {"job_id": checkpoint_source_job_id,
+                    "session_id": session.session_id, "settled": False, **(checkpoint_source_job_state or {})}
+        self._remember_new_session_max_turns(session, agent_def)
         session.node_id = node_id
+        if checkpoint_recipient is None:
+            checkpoint_recipient = ({"kind": "workflow", "workflow_id": workflow_id or "", "task_id": task_id or "",
+                                     "node_id": node_id, "attempt_count": 0, "rejection_count": 0}
+                                    if is_workflow_node else {"kind": "cron", "job_id": checkpoint_source_job_id}
+                                    if checkpoint_kind == "cron" else {"kind": "session"})
         session._auto_flow = auto_flow
         session._on_auto_complete = on_auto_complete
 
@@ -706,15 +656,20 @@ class SessionManager(SessionLifecycleMixin):
             session._on_record_append = _push_wf_message
 
         # 2. 分配 workspace（必须在 prompt 构建前，因为 session_meta 需要 workspace_path）
+        inherited = None if workspace_path else self._project_workspace_of(parent_id)
         if workspace_path:
             session.workspace_path = workspace_path
             logger.info(f"Sub session {session.session_id} workspace (workflow): {workspace_path}")
+        elif inherited:
+            session.workspace_path = inherited
+            logger.info(f"Sub session {session.session_id} workspace (parent project): {inherited}")
         elif self._workspace_manager:
             ws_path = self._workspace_manager.create_workspace(session.session_id)
             session.workspace_path = str(ws_path)
             logger.info(f"Sub session {session.session_id} workspace: {ws_path}")
 
-        self.register_runtime_session(session)
+        if runtime_kind == "native":
+            self.register_runtime_session(session)
 
         # 解析 prompt_template 用于路由
         prompt_template = agent_def.prompt_template if agent_def else "subagent"
@@ -723,10 +678,12 @@ class SessionManager(SessionLifecycleMixin):
         builder = getattr(self, '_prompt_builder', None)
         if builder:
             if prompt_template == "compressor":
-                full_prompt = builder.build(agent_type)
+                full_prompt = builder.build(agent_type, session_type="sub")
             else:
                 full_prompt = builder.build(
-                    agent_type, session=session,
+                    agent_type,
+                    session=session,
+                    session_type="sub",
                     custom_append=combined_append,
                     is_workflow=is_workflow_node,
                     upstream_summary=upstream_summary,
@@ -737,7 +694,8 @@ class SessionManager(SessionLifecycleMixin):
                 session, agent_def, agent_type, combined_append,
                 is_workflow_node, upstream_summary,
             )
-        session.system_prompt = full_prompt
+        if not resume_session_id:
+            session.system_prompt = full_prompt
 
         # 4. 存储 on_node_complete 和 on_reject_upstream（_invoke_graph 通过 set_session_context 注入）
         session._on_node_complete = on_node_complete
@@ -748,13 +706,17 @@ class SessionManager(SessionLifecycleMixin):
         if prompt_template == "compressor":
             sub_tools = []
         elif assembler:
+            from src.agent.session_scope import is_interactive_delegated_sub
             sub_tools = assembler.build(
                 agent_type,
+                session_type="sub",
+                interactive_sub=is_interactive_delegated_sub(session) and not is_workflow_node,
                 is_workflow_node=is_workflow_node,
                 agent_definition=agent_def,
                 workspace_path=session.workspace_path or "",
                 enable_complete_node_task=enable_complete_node_task,
                 enable_reject_upstream=on_reject_upstream is not None,
+                session=session if runtime_kind == "native" else None,
             )
         else:
             sub_tools = []
@@ -762,27 +724,12 @@ class SessionManager(SessionLifecycleMixin):
         # 6. Graph 初始化
         max_rounds = agent_def.max_turns if agent_def else SUB_AGENT_MAX_ROUNDS
         from src.core.llm_client import create_llm
-        if model_override:
-            final_model = model_override
-        elif agent_def and agent_def.model:
-            final_model = agent_def.model
-        elif parent_id:
-            # model=null -> 继承父会话的模型
-            parent_session = self.sessions.get(parent_id)
-            if parent_session and parent_session.model_id:
-                final_model = parent_session.model_id
-                logger.info(
-                    f"Sub session {session.session_id} 继承父会话 {parent_id} 的模型: {final_model}"
-                )
-            else:
-                final_model = None
-                logger.warning(
-                    f"Sub session {session.session_id} 未配置模型且父会话 {parent_id} 无 model_id"
-                )
-        else:
-            final_model = None
-        agent_params = dict(agent_def.model_params or {}) if agent_def else {}
-        agent_params.update(model_params_override or {})
+        final_model = planned_model
+        if resume_session_id:
+            final_model = session.model_id
+        agent_params = dict(session.model_params) if resume_session_id else (dict(agent_def.model_params or {}) if agent_def else {})
+        if reasoning_overrides:
+            agent_params.update(reasoning_overrides)
         request_fingerprint = None
         if is_workflow_node:
             from src.workflow.request_fingerprint import (
@@ -804,64 +751,115 @@ class SessionManager(SessionLifecycleMixin):
         }
         if request_fingerprint:
             create_llm_kwargs["request_fingerprint"] = request_fingerprint
-        sub_llm = create_llm(**create_llm_kwargs)
-        session.model_id = final_model  # 记录模型标识到 session
-        session.model_params = dict(agent_params or {})
-        session.setup_graph(llm=sub_llm, tools=sub_tools)
-        session.start_consumer()
+            if moderation_recovery:
+                create_llm_kwargs["moderation_recovery"] = moderation_recovery
+        session.request_fingerprint = request_fingerprint
+        session.disable_compression = disable_compression is True
+        if runtime_kind != "native":
+            from src.cli_agent.session_factory import attach_session_runtime
+            from src.extension_api import CliRuntimeError
+            from src.session_runtime.errors import session_runtime_failure
 
-        await session.async_save()
+            try:
+                await attach_session_runtime(
+                    self, session, agent_def=agent_def, runtime_kind=runtime_kind, model_id=final_model,
+                    model_params=agent_params, tools=sub_tools,
+                )
+            except CliRuntimeError as exc:
+                return session_runtime_failure(exc, creating=True)
+            self.register_runtime_session(session)
+        else:
+            sub_llm = create_llm(**create_llm_kwargs)
+            session.model_id = final_model  # 记录模型标识到 session
+            session.model_params = dict(agent_params or {})
+            session.setup_graph(llm=sub_llm, tools=sub_tools)
+        new_workflow_session = is_workflow_node and not resume_session_id
+        if new_workflow_session:
+            # The frozen identity/prompt must exist before this ID is returned
+            # or its first input is scheduled. A failed save starts no consumer.
+            await session.async_save(force=True, strict=True)
+        session.start_consumer()
+        if not new_workflow_session:
+            await session.async_save()
         logger.info(f"Sub session {session.session_id} 已创建并预编译 Graph，agent_type={agent_type}")
 
-        _try_emit_event({"type": "session_update", "action": "created", "session_id": session.session_id, "session_type": "sub", "task": task_description[:100], "status": "running"})
+        _try_emit_event({"type": "session_update", "action": "created", "session_id": session.session_id, "session_type": "sub", "task": session.display_title[:100], "status": "running"})
 
         # 异步发送首条消息（task_description 作为第一轮对话的 HumanMessage）
         async def _auto_first_message():
             completion_exception: BaseException | None = None
             try:
                 event_callback = self._make_event_callback(session.session_id)
-                await session.send_message(
-                    content=task_description,
-                    event_callback=event_callback,
-                    max_rounds=max_rounds,
-                )
+                if resume_session_id:
+                    from src.workflow.checkpoint_recovery import restore_checkpoint_completion
+                    snapshot = await session._checkpoint_snapshot()
+                    from src.agent.checkpoint_turns import native_turn_complete
+                    from src.agent.session_checkpoint import CheckpointResumeRequired
+                    if snapshot is None:
+                        raise RuntimeError("原会话检查点不存在")
+                    if not snapshot.next and not native_turn_complete(session, snapshot):
+                        raise CheckpointResumeRequired("原会话仍在等待工具结果或审批")
+                    restore_checkpoint_completion(session)
+                    if snapshot.next:
+                        await session.resume_checkpoint(event_callback=event_callback)
+                else:
+                    await session.send_message(
+                        content=task_description,
+                        event_callback=event_callback,
+                        max_rounds=max_rounds,
+                        checkpoint_recipient=checkpoint_recipient,
+                    )
                 _try_emit_event({"type": "session_update", "action": "status_changed", "session_id": session.session_id, "status": session.status})
             except asyncio.CancelledError as exc:
-                session.status = "error"
-                completion_exception = exc
-                logger.info(f"Sub session {session.session_id} 被取消")
+                if session._abort_requested and not session.termination_requested:
+                    session.status = "completed"
+                    logger.info(f"Sub session {session.session_id} 本轮已中止，保留可续接状态")
+                else:
+                    session.status = "error"
+                    completion_exception = exc
+                    logger.info(f"Sub session {session.session_id} 被取消")
             except GraphRecursionError as exc:
                 # 已在 session._invoke_graph 中记录上下文日志，此处只标记状态
                 session.status = "error"
                 completion_exception = exc
             except Exception as e:
-                session.status = "error"
-                completion_exception = e
-                logger.error(f"Sub session {session.session_id} 首条消息执行异常: {e}", exc_info=True)
-                await self.notification_broadcaster.put({
-                    "type": "error", "from": session.session_id,
-                    "content": f"子会话 {session.session_id} 运行出错: {str(e)}",
-                    "status": "error",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
+                if session._abort_requested and not session.termination_requested:
+                    session.status = "completed"
+                    logger.info(f"Sub session {session.session_id} 本轮已中止（{e}），保留可续接状态")
+                else:
+                    session.status = "error"
+                    completion_exception = e
+                    if getattr(e, "code", None) == "input_not_received":
+                        logger.error("Sub session preparation rejected | session_id=%s | code=%s | message_id=%s",
+                                     session.session_id, e.code, e.message_id)
+                    else:
+                        logger.error(f"Sub session {session.session_id} 首条消息执行异常: {e}", exc_info=True)
+                    if session.runtime_kind != "native":
+                        from src.core.provider_errors import present_session_error
+                        failure_message = present_session_error(e).message
+                    elif is_workflow_node:
+                        failure_message = workflow_agent_failure_error(session_status=session.status, exception=e)
+                    else:
+                        failure_message = str(e)
+                    notification = {
+                        "type": "error", "from": session.session_id,
+                        "content": f"子会话 {session.session_id} 运行出错: {failure_message}",
+                        "status": "error",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                    if session.parent_id:
+                        notification["parent_session_id"] = session.parent_id
+                    await self.notification_broadcaster.put(notification)
+                    if session.parent_id:
+                        from src.web.event_bus import event_bus
+
+                        await event_bus.emit_chat({
+                            "type": "notification", "session_id": session.parent_id, "data": notification,
+                        })
             finally:
                 # graph 完全结束后通知 agent.py，确保 record 已包含所有消息
-                if session._on_auto_complete:
-                    last_msg = session.get_last_assistant_message() if hasattr(session, 'get_last_assistant_message') else ""
-                    if session.status == "completed":
-                        session._on_auto_complete(
-                            session.session_id, last_msg, "success", "",
-                        )
-                    else:
-                        session._on_auto_complete(
-                            session.session_id,
-                            last_msg,
-                            "failure",
-                            workflow_agent_failure_error(
-                                session_status=session.status,
-                                exception=completion_exception,
-                            ),
-                        )
+                from src.workflow.checkpoint_results import notify_auto_completion
+                notify_auto_completion(session, exception=completion_exception)
 
                 session.updated_at = datetime.now(timezone.utc).isoformat()
                 await session.async_save()
@@ -872,7 +870,9 @@ class SessionManager(SessionLifecycleMixin):
         # 通过 contextvars 穿透——否则子会话的 astream_events 事件会被主会话的
         # callback 捕获，导致子会话 token 串流到主会话的 WebSocket
         import contextvars
+        from src.core.task_execution_budget import seed_execution_budget_context
         clean_ctx = contextvars.Context()  # 全新的空 context
+        seed_execution_budget_context(clean_ctx)
 
         task = asyncio.create_task(
             _auto_first_message(), name=f"sub-{session.session_id}", context=clean_ctx
@@ -880,234 +880,3 @@ class SessionManager(SessionLifecycleMixin):
         self._sub_tasks[session.session_id] = task
 
         return {"success": True, "session_id": session.session_id, "message": f"子会话 {session.session_id} 已创建并开始执行"}
-
-    # ============================================================
-    # 统一消息发送入口
-    # ============================================================
-
-    async def send_message_to_session(
-        self,
-        session_id: str,
-        message: str,
-        event_callback: Callable[[dict], Awaitable[None]] | None = None,
-        max_rounds: int | None = None,
-    ) -> dict:
-        """
-        向任意会话发送消息（统一入口）。
-
-        无论目标是 main session 还是 sub session，
-        都通过 session.send_message() 走相同的 graph invoke 流程。
-
-        Args:
-            session_id: 目标会话 ID
-            message: 消息内容
-            event_callback: 可选的流式事件回调
-            max_rounds: 可选的最大工具调用轮次
-
-        Returns:
-            {"success": bool, "message": str, "reply": str}
-        """
-        try:
-            async with self.session_runtime(session_id) as session:
-                if not session:
-                    return {"success": False, "message": f"未找到会话 {session_id}"}
-                if session.compiled_graph is None:
-                    return {"success": False, "message": f"会话 {session_id} 的 Graph 未初始化"}
-                if session.status == "error":
-                    return {"success": False, "message": f"会话 {session_id} 状态为 error，无法发送消息"}
-                if session.status == "streaming":
-                    return {"success": False, "message": f"会话 {session_id} 正在处理中，请稍后再试"}
-
-                # 所有会话走同一事件回调协议。
-                cb = event_callback or self._make_event_callback(session_id)
-                reply = await session.send_message(
-                    content=message,
-                    event_callback=cb,
-                    max_rounds=max_rounds,
-                )
-                return {"success": True, "message": "消息已处理", "reply": reply[:500]}
-        except Exception as e:
-            logger.error(f"向会话 {session_id} 发送消息失败: {e}", exc_info=True)
-            return {"success": False, "message": f"消息处理失败: {str(e)}"}
-
-    async def edit_message_to_session(
-        self,
-        session_id: str,
-        message_id: str,
-        new_content: str,
-        event_callback: Callable[[dict], Awaitable[None]] | None = None,
-    ) -> dict:
-        """
-        编辑会话中的指定消息并重新发送。
-
-        Args:
-            session_id: 目标会话 ID
-            message_id: 要编辑的消息 ID（如 "msg_00003"）
-            new_content: 编辑后的消息内容
-            event_callback: 可选的流式事件回调
-
-        Returns:
-            {"success": bool, "message": str, "reply": str}
-        """
-        try:
-            async with self.session_runtime(session_id) as session:
-                if not session:
-                    return {"success": False, "message": f"未找到会话 {session_id}"}
-                if session.compiled_graph is None:
-                    return {"success": False, "message": f"会话 {session_id} 的 Graph 未初始化"}
-                if session.status == "error":
-                    return {"success": False, "message": f"会话 {session_id} 状态为 error，无法编辑消息"}
-                if session.status == "streaming":
-                    return {"success": False, "message": f"会话 {session_id} 正在流式输出中，无法编辑消息"}
-                cb = event_callback or self._make_event_callback(session_id)
-                reply = await session.edit_message_and_resend(
-                    message_id=message_id,
-                    new_content=new_content,
-                    event_callback=cb,
-                )
-                return {
-                    "success": True,
-                    "message": "消息已编辑并重新处理",
-                    "reply": reply[:500] if reply else "",
-                }
-        except Exception as e:
-            logger.error(f"编辑会话 {session_id} 的消息 {message_id} 失败: {e}", exc_info=True)
-            return {"success": False, "message": f"编辑消息失败: {str(e)}"}
-
-    # ============================================================
-    # 统一消息路由
-    # ============================================================
-
-    def _format_agent_header(self, from_session_id: str, task: str = "") -> str:
-        """使用可配置模板格式化 Agent 间消息标头。"""
-        from src.config import AGENT_MESSAGE_HEADER
-        session = self.sessions.get(from_session_id)
-        task_info = f" | 任务: {task}" if task else ""
-        return AGENT_MESSAGE_HEADER.format(
-            source_type="会话",
-            source_id=from_session_id,
-            task_info=task_info,
-        )
-
-    async def route_message(self, from_session_id: str, to_session_id: str, content: str) -> dict:
-        """统一消息路由：将消息从 from_session 发送到 to_session。
-
-        所有 session 平等对待，不做方向校验（Main/Sub 区分）。
-        仅负责格式化消息头并入队到目标 session。
-
-        Args:
-            from_session_id: 发送方 session_id
-            to_session_id: 接收方 session_id
-            content: 消息内容
-
-        Returns:
-            {"success": bool, "message": str}
-        """
-        from_session = self.sessions.get(from_session_id)
-        if not from_session:
-            return {"success": False, "message": f"未找到发送方会话 {from_session_id}"}
-
-        to_session = self.sessions.get(to_session_id)
-        if not to_session:
-            return {"success": False, "message": f"未找到目标会话 {to_session_id}"}
-
-        if to_session.compiled_graph is None:
-            return {"success": False, "message": f"目标会话 {to_session_id} 的 Graph 未初始化"}
-
-        # Scope 隔离：校验两个 session 是否在同一棵树内
-        from_root = self._get_root_main(from_session_id)
-        to_root = self._get_root_main(to_session_id)
-        if from_root != to_root or from_root is None:
-            return {"success": False, "message": f"跨主会话通信不被允许 ({from_session_id[:8]} 与 {to_session_id[:8]} 不在同一棵树)"}
-
-        # 格式化消息头 + 内容
-        task = from_session.task_description[:100] if from_session.task_description else ""
-        header = self._format_agent_header(from_session_id, task)
-        full_content = f"{header}\n\n{content}"
-
-        # 入队到目标 session（按目标类型选择事件通道：main→chat，sub→events）
-        await to_session.enqueue(
-            content=full_content,
-            priority=1,
-            source=f"agent:{from_session_id}",
-            source_name=f"agent_{from_session_id}",
-            event_callback=(
-                self._make_main_auto_callback(to_session_id)
-                if to_session.session_type == "main"
-                else self._make_event_callback(to_session_id)
-            ),
-        )
-
-        logger.info(f"{from_session_id[:8]} -> {to_session_id[:8]}: {content[:80]}")
-        return {"success": True, "message": f"消息已发送到会话 {to_session_id}"}
-
-    # ============================================================
-    # 废弃接口（保留兼容，内部转发到 route_message）
-    # ============================================================
-
-    async def send_to_sub(self, session_id: str, message: str) -> dict:
-        """[废弃] 向子会话发送消息，请使用 route_message()。"""
-        import warnings
-        warnings.warn("send_to_sub is deprecated, use route_message() instead", DeprecationWarning, stacklevel=2)
-        return await self.route_message(
-            from_session_id=self.main_session_id or "",
-            to_session_id=session_id,
-            content=message,
-        )
-
-    async def report_to_main(self, from_session_id: str, content: str, status: str = "progress") -> dict:
-        """[废弃] 向主代理上报进展，请使用 route_message()。"""
-        import warnings
-        warnings.warn("report_to_main is deprecated, use route_message() instead", DeprecationWarning, stacklevel=2)
-        return await self.route_message(
-            from_session_id=from_session_id,
-            to_session_id=self.main_session_id or "",
-            content=content,
-        )
-
-    async def send_to_main(self, from_session_id: str, message: str) -> dict:
-        """[废弃] 向主代理发送消息，请使用 route_message()。"""
-        import warnings
-        warnings.warn("send_to_main is deprecated, use route_message() instead", DeprecationWarning, stacklevel=2)
-        return await self.route_message(
-            from_session_id=from_session_id,
-            to_session_id=self.main_session_id or "",
-            content=message,
-        )
-
-    def _make_main_auto_callback(self, session_id: str | None = None) -> Callable[[dict], Awaitable[None]]:
-        """为 Agent 间自动触发的 main session 对话创建事件回调。
-
-        事件通过 event_bus 广播，前端能实时看到目标 main session 的自动回复。
-
-        Args:
-            session_id: 目标 main session ID，为 None 时回退到 Chat WS 默认 main
-        """
-        target_session = self.sessions.get(session_id) if session_id else self.get_main_session()
-        _sid = target_session.session_id if target_session else ""
-
-        async def callback(event: dict):
-            from src.web.event_bus import event_bus
-            event["session_id"] = _sid
-            event_type = event.get("type", "")
-            # 推送到 chat 通道（前端 chat WS 能收到）
-            await event_bus.emit_chat(event)
-            # 状态事件也推送到 events 通道
-            if event_type == "stream_start":
-                await event_bus.emit_event({
-                    "type": "session_update", "action": "status_changed",
-                    "session_id": _sid, "status": "streaming",
-                })
-            elif event_type == "stream_end":
-                await event_bus.emit_event({
-                    "type": "session_update", "action": "status_changed",
-                    "session_id": _sid, "status": "completed",
-                })
-                if target_session:
-                    serialized = [m for m in target_session.record if is_visible_to_frontend(m)]
-                    await event_bus.emit_chat({
-                        "type": "chain_end",
-                        "messages": serialized,
-                        "session_id": _sid,
-                    })
-        return callback

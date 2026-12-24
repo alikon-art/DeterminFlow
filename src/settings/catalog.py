@@ -6,36 +6,27 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 CORE_SECTION_IDS: tuple[str, ...] = (
-    "appearance",
-    "desktop",
+    "general",
     "models",
+    "instructions",
+    "prompts",
     "agent",
-    "roundtable",
     "coding",
     "compression",
-    "memory",
-    "workspace",
-    "system",
+    "storage",
+    "about",
 )
 
 CORE_SECTION_ID_SET = frozenset(CORE_SECTION_IDS)
 
 _CORE_SECTIONS: tuple[dict[str, Any], ...] = (
     {
-        "id": "appearance",
-        "title": "外观",
+        "id": "general",
+        "title": "通用",
         "owner": "core",
         "kind": "core",
         "order": 10,
-        "description": "主题与界面外观。",
-    },
-    {
-        "id": "desktop",
-        "title": "桌面",
-        "owner": "core",
-        "kind": "core",
-        "order": 20,
-        "description": "桌面应用更新。",
+        "description": "主题与对话偏好。",
     },
     {
         "id": "models",
@@ -46,20 +37,28 @@ _CORE_SECTIONS: tuple[dict[str, Any], ...] = (
         "description": "模型供应商与可用模型。",
     },
     {
+        "id": "instructions",
+        "title": "全局指令",
+        "owner": "core",
+        "kind": "core",
+        "order": 32,
+        "description": "编辑 determinflow.md，并管理提示词对它的引用。",
+    },
+    {
+        "id": "prompts",
+        "title": "提示词",
+        "owner": "core",
+        "kind": "core",
+        "order": 34,
+        "description": "提示词模板。",
+    },
+    {
         "id": "agent",
-        "title": "多 Agent",
+        "title": "智能体",
         "owner": "core",
         "kind": "core",
         "order": 40,
-        "description": "多 Agent 会话参数。",
-    },
-    {
-        "id": "roundtable",
-        "title": "圆桌",
-        "owner": "core",
-        "kind": "core",
-        "order": 50,
-        "description": "圆桌会议参数。",
+        "description": "智能体参数。",
     },
     {
         "id": "coding",
@@ -71,35 +70,27 @@ _CORE_SECTIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "compression",
-        "title": "压缩",
+        "title": "上下文压缩",
         "owner": "core",
         "kind": "core",
         "order": 70,
         "description": "会话压缩策略。",
     },
     {
-        "id": "memory",
-        "title": "记忆",
-        "owner": "core",
-        "kind": "core",
-        "order": 80,
-        "description": "长期记忆总开关与运行参数。",
-    },
-    {
-        "id": "workspace",
-        "title": "持久工作区",
-        "owner": "core",
-        "kind": "core",
-        "order": 90,
-        "description": "",
-    },
-    {
-        "id": "system",
-        "title": "系统",
+        "id": "storage",
+        "title": "存储",
         "owner": "core",
         "kind": "core",
         "order": 100,
-        "description": "系统参数。",
+        "description": "",
+    },
+    {
+        "id": "about",
+        "title": "关于",
+        "owner": "core",
+        "kind": "core",
+        "order": 900,
+        "description": "版本、提交号与服务信息。",
     },
 )
 

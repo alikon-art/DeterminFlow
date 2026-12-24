@@ -254,16 +254,26 @@ class MCPClient:
 
         自动根据路由表找到正确的 Server。
         """
+        from src.agent.session_checkpoint import checkpoint_enabled
+        from src.session.context import get_session_context
+        context = get_session_context()
+        calling_session = context.get("session")
+        checkpointed = calling_session is not None and checkpoint_enabled(calling_session)
+        tool_call_id = context.get("tool_call_id")
+        call_options = ({"meta": {"tool_call_id": tool_call_id, "idempotency_key": tool_call_id}}
+                        if tool_call_id else {})
         server_name = self._tool_routing.get(name)
         if not server_name:
             return json.dumps({"error": f"未知工具: {name}"}, ensure_ascii=False)
 
         session = self.connections.get(server_name)
         if not session:
+            if checkpointed:
+                raise RuntimeError("MCP 工具服务未连接")
             return json.dumps({"error": f"Server '{server_name}' 未连接"}, ensure_ascii=False)
 
         try:
-            result = await session.call_tool(name, arguments)
+            result = await session.call_tool(name, arguments, **call_options)
             if result.content:
                 texts = []
                 for item in result.content:
@@ -274,6 +284,11 @@ class MCPClient:
                 return "\n".join(texts)
             return json.dumps({"message": "工具执行完成，无返回内容"}, ensure_ascii=False)
         except Exception as e:
+            if checkpointed:
+                # A failed MCP invocation has no durable result. Native graph
+                # recovery owns retrying it. Returned business results, including
+                # isError responses, keep their existing string-result contract.
+                raise
             logger.error(f"调用工具 {name} (server={server_name}) 失败: {e}", exc_info=True)
             return json.dumps({"error": "工具调用失败，请查看服务日志"}, ensure_ascii=False)
 

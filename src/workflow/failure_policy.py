@@ -6,7 +6,12 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Protocol
 
-from .runtime_models import NodeExecutionState
+from src.core.moderation_recovery import (
+    automatic_retry_blocked_by_moderation,
+    normalize_persisted_recovery,
+)
+
+from .runtime_models import NodeExecutionState, current_node_error_info
 
 
 MAX_AUTO_RETRY_COUNT = 20
@@ -52,6 +57,16 @@ def can_auto_retry(
     state: NodeExecutionState,
 ) -> bool:
     """只有失败节点且当前失败链仍有预算时才允许自动重试。"""
+    from src.core.task_execution_budget import (
+        is_task_execution_budget_non_retryable_error,
+    )
+
+    if str(state.error or "").startswith(("checkpoint_resume_required:", "input_not_received:")):
+        return False
+    if is_task_execution_budget_non_retryable_error(state.error):
+        return False
+    if automatic_retry_blocked_by_moderation(state):
+        return False
     return (
         normalize_node_status(state.status) == "failed"
         and automatic_retries_remaining(node, state) > 0
@@ -63,6 +78,12 @@ def should_auto_skip(
     state: NodeExecutionState,
 ) -> bool:
     """自动重试耗尽后，按节点策略决定是否跳过。"""
+    from .output_artifacts import OUTPUT_CLEANUP_ERROR_PREFIX
+
+    # A failed invalidation can leave a previously valid file behind. Advancing
+    # to downstream validators would let it masquerade as current output.
+    if str(state.error or "").startswith((OUTPUT_CLEANUP_ERROR_PREFIX, "checkpoint_resume_required:", "input_not_received:")):
+        return False
     return (
         normalize_node_status(state.status) == "failed"
         and bool(getattr(node, "fail_auto_skip", False))
@@ -76,15 +97,19 @@ def _copy_state(
 ) -> NodeExecutionState:
     """复制状态及其可变字段，避免策略函数修改调用方对象。"""
     copied_fields = {
+        "error_info": deepcopy(state.error_info),
         "outputs": deepcopy(state.outputs),
         "token_usage": deepcopy(state.token_usage),
         "token_usage_calls": deepcopy(state.token_usage_calls),
         "rejection_history": deepcopy(state.rejection_history),
         "iteration_history": deepcopy(state.iteration_history),
         "child_states": deepcopy(state.child_states),
+        "archived_child_usage": deepcopy(state.archived_child_usage),
         "attempt_history": deepcopy(state.attempt_history),
         "output_repair_history": deepcopy(state.output_repair_history),
         "input_snapshot": deepcopy(state.input_snapshot),
+        "output_retry_context": deepcopy(state.output_retry_context),
+        "moderation_recovery": deepcopy(state.moderation_recovery),
     }
     copied_fields.update(changes)
     return replace(state, **copied_fields)
@@ -123,19 +148,26 @@ def begin_node_attempt(
         state,
         status="running",
         session_id=state.session_id if reissuing_approval else "",
+        checkpoint_turn_id=state.checkpoint_turn_id if reissuing_approval else None,
         started_at=started_at,
         completed_at=None,
         summary=state.summary if reissuing_approval else "",
         error="",
+        error_info={},
         outputs={},
         stdout="",
         stderr="",
         is_skipped=False,
         attempt_count=state.attempt_count + 1,
-        output_repair_count=0,
+        output_repair_count=state.output_repair_count if reissuing_approval and state.session_id else 0,
         next_retry_at=None,
         input_snapshot=deepcopy(frozen_input),
         upstream_summary_snapshot=frozen_upstream,
+        moderation_recovery=(
+            {}
+            if state.next_attempt_trigger == INITIAL_ATTEMPT_TRIGGER
+            else deepcopy(state.moderation_recovery)
+        ),
     )
 
 
@@ -147,6 +179,7 @@ def record_attempt(
 ) -> NodeExecutionState:
     """把当前尝试写入历史；同一 attempt_number 重放时原位覆盖。"""
     normalized = normalize_node_status(status or state.status)
+    error_info = current_node_error_info(normalized, state.error, state.error_info)
     record = {
         "attempt_number": state.attempt_count,
         "trigger": state.next_attempt_trigger,
@@ -157,7 +190,11 @@ def record_attempt(
         "started_at": state.started_at,
         "completed_at": completed_at or state.completed_at,
         "error": state.error,
+        "error_info": deepcopy(error_info),
     }
+    recovery = normalize_persisted_recovery(state.moderation_recovery)
+    if recovery:
+        record["moderation_recovery"] = recovery
     history = deepcopy(state.attempt_history)
     if history and history[-1].get("attempt_number") == state.attempt_count:
         history[-1] = record
@@ -168,6 +205,7 @@ def record_attempt(
         status=normalized,
         completed_at=completed_at or state.completed_at,
         attempt_history=history,
+        error_info=error_info,
     )
 
 
@@ -202,26 +240,45 @@ def prepare_node_retry(
         if trigger == AUTO_RETRY_TRIGGER
         else 0
     )
+    preserved_recovery = (
+        deepcopy(state.moderation_recovery)
+        if trigger == AUTO_RETRY_TRIGGER
+        else {}
+    )
+    child_reset = {}
+    if not preserve_child_runtime:
+        child_reset = {
+            "child_states": {},
+            "archived_child_usage": state.snapshot_child_usage(),
+        }
     return _copy_state(
         state,
         status="retry_waiting" if next_retry_at is not None else "pending",
         session_id="",
+        checkpoint_turn_id=None,
         started_at=None,
         completed_at=None,
         summary="",
         error="",
+        error_info={},
         rejection_reason="",
         outputs={},
         stdout="",
         stderr="",
-        child_states=(
-            deepcopy(state.child_states) if preserve_child_runtime else {}
-        ),
         is_skipped=False,
         automatic_retry_count=automatic_retry_count,
         next_retry_at=next_retry_at,
         next_attempt_trigger=trigger,
+        moderation_recovery=preserved_recovery,
+        **child_reset,
     )
+
+
+def clear_completed_recovery(state: NodeExecutionState) -> NodeExecutionState:
+    """成功尝试只把恢复记录留在历史里，避免下一次失败沿用已消费的来源。"""
+    if state.status != "completed" or not state.moderation_recovery:
+        return state
+    return _copy_state(state, moderation_recovery={})
 
 
 def activate_scheduled_retry(state: NodeExecutionState) -> NodeExecutionState:
@@ -243,6 +300,7 @@ def apply_failure_skip(
         state,
         status="skipped",
         session_id="",
+        checkpoint_turn_id=None,
         completed_at=completed_at or state.completed_at,
         summary="",
         outputs={},
@@ -250,4 +308,5 @@ def apply_failure_skip(
         stderr="",
         is_skipped=True,
         next_retry_at=None,
+        moderation_recovery={},
     )

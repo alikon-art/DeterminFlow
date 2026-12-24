@@ -1,5 +1,8 @@
 """LLM 配置工厂 - 根据 Provider Adapter 创建对应的聊天模型客户端。"""
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import re
 from typing import Any, Literal
@@ -9,20 +12,58 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage, AIMessage
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.runnables.config import ensure_config, merge_configs
-from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models import base as openai_base
+
+from src.core.openai_usage_adapter import UsageSafeChatOpenAI
 
 import os
 import warnings
 
+from src.core.moderation_recovery import (
+    apply_submitted_recovery_headers,
+    is_moderation_transport_error,
+)
 from src.core.provider_errors import (
     classify_provider_error_code,
     is_permanent_provider_error,
 )
+from src.core.model_call_metering import (
+    attach_resolved_model_id,
+    wrap_llm_with_model_call_metering,
+)
+from src.core.model_timeout import (
+    MODEL_TIMEOUT_ATTR,
+    DeadlineClock,
+    ModelInvocationTimeout,
+    activate_clock,
+    assign_request_timeouts,
+    chunk_has_model_output,
+    deactivate_clock,
+    install_anthropic_transport_timeout,
+    invocation_limit_seconds,
+    resolve_model_timeout_bounds,
+    wrap_llm_with_invocation_deadline,
+)
+from src.core.task_execution_budget import wrap_llm_with_execution_budget
 
 logger = logging.getLogger(__name__)
 REQUEST_FINGERPRINT_HEADER = "X-DeterminFlow-Request-Fingerprint"
+_RECOVERY_SUBMISSION_FLAG = "_determinflow_recovery_submission"
 _REQUEST_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+_SUPPRESS_WRAPPER_RETRY: ContextVar[bool] = ContextVar(
+    "determinflow_suppress_llm_wrapper_retry",
+    default=False,
+)
+
+
+@contextmanager
+def suppress_llm_wrapper_retry(enabled: bool = True) -> Iterator[None]:
+    """在作用域内将 _wrap_llm_with_retry 的有效重试次数置 0，保留流追踪与异常打标。"""
+    token = _SUPPRESS_WRAPPER_RETRY.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _SUPPRESS_WRAPPER_RETRY.reset(token)
 
 
 def _apply_request_fingerprint_headers(
@@ -97,7 +138,28 @@ def _patched_convert_message_to_dict(
             message_dict["reasoning_content"] = reasoning_content
             logger.debug(f"[PATCH 1] 添加 reasoning_content 到消息字典 (长度: {len(reasoning_content)})")
 
+    if api == "responses":
+        content = message_dict.get("content")
+        if isinstance(content, list):
+            message_dict["content"] = [
+                _responses_image_block(block) for block in content
+            ]
+
     return message_dict
+
+
+def _responses_image_block(block: Any) -> Any:
+    """Keep data-URI image_url blocks valid for the Responses API."""
+    if not isinstance(block, dict) or block.get("type") != "image_url":
+        return block
+    image = block.get("image_url")
+    url = image.get("url") if isinstance(image, dict) else None
+    if not isinstance(url, str) or not url.startswith("data:image/"):
+        return block
+    converted = {"type": "input_image", "image_url": url}
+    if isinstance(image, dict) and image.get("detail"):
+        converted["detail"] = image["detail"]
+    return converted
 
 
 openai_base._convert_message_to_dict = _patched_convert_message_to_dict
@@ -152,6 +214,21 @@ openai_base._convert_delta_to_message_chunk = _patched_convert_delta_to_message_
 logger.info("已应用 DeepSeek V4 reasoning_content 支持补丁")
 
 
+def _reject_cli_agent_model(resolved: str, model_manager: Any) -> None:
+    """cli_agent Provider 给出的是运行时工厂，不能构造原生聊天客户端。"""
+    provider_id, model_name = resolved.split(":", 1)
+    if model_manager.get_provider(provider_id) is None:
+        return
+    try:
+        api_format = model_manager.get_provider_api_format(provider_id, model_name)
+    except ValueError:
+        return
+    if api_format == "cli_agent":
+        raise ModelConfigurationNotAvailableError(
+            f"模型 {resolved} 属于 CLI 委托运行时，不能作为原生模型客户端使用"
+        )
+
+
 def _resolve_provider_config(
     model_override: str,
     model_manager: Any,
@@ -202,9 +279,17 @@ def _merge_params(
             {
                 key: value
                 for key, value in model_params.items()
-                if value is not None or key == "response_format"
+                if value is not None or key in {"response_format", "thinking_budget"}
             }
         )
+        if (
+            model_params.get("reasoning_effort") is not None
+            and "thinking_budget" not in model_params
+            and model_manager.get_model_provider_type(provider_id, model_name) == "qwen"
+        ):
+            # A selected effort overrides an inherited Qwen budget. Explicit
+            # legacy budget configurations still take the budget path.
+            merged_params["thinking_budget"] = None
 
     request = model_manager.build_provider_request(
         provider_id, merged_params, provider_config, model_name=model_name
@@ -268,11 +353,8 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
     Returns:
         包装后的 ChatOpenAI 实例（就地修改）
     """
-    max_retries = retry_config.get("max_retries", 3)
+    max_retries = max(0, int(retry_config.get("max_retries", 3)))
     delays = retry_config.get("delays", [5, 15, 30])
-
-    if max_retries <= 0:
-        return llm
 
     # 确保 delays 长度足够（不足时用最后一个值填充）
     delays = list(delays)
@@ -288,8 +370,9 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
         def __init__(self):
             self.chunk_count = 0
 
-        def on_llm_new_token(self, _token, **_kwargs):
-            self.chunk_count += 1
+        def on_llm_new_token(self, token, **kwargs):
+            if token or chunk_has_model_output(kwargs.get("chunk")):
+                self.chunk_count += 1
 
     def _tracked_ainvoke_arguments(args, kwargs, tracker):
         tracked_args = list(args)
@@ -311,10 +394,17 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
         # Failed provider calls frequently have no final usage payload. Keep
         # this explicit on the propagated error in addition to the audit log.
         provider_error_code = classify_provider_error_code(error)
+        recovery_submission = bool(getattr(llm, _RECOVERY_SUBMISSION_FLAG, False))
         for attribute, value in (
             ("llm_partial_stream_emitted", partial_stream_emitted),
             ("llm_provider_usage_status", "unavailable_on_failed_attempt"),
-            ("llm_retry_suppressed", partial_stream_emitted),
+            ("llm_recovery_submission", recovery_submission),
+            (
+                "llm_retry_suppressed",
+                partial_stream_emitted
+                or recovery_submission
+                or is_moderation_transport_error(error),
+            ),
             ("provider_error_code", provider_error_code),
         ):
             if value is None and attribute == "provider_error_code":
@@ -329,6 +419,7 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
         *,
         kind: str,
         attempt: int,
+        effective_max_retries: int,
         partial_stream_emitted: bool,
         extra: str = "",
     ) -> bool:
@@ -340,7 +431,33 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
                 f"{extra}, error={type(error).__name__})"
             )
             return False
+        if isinstance(error, ModelInvocationTimeout):
+            logger.error(
+                f"LLM {kind} 已达到整段调用时限，停止重试 "
+                f"(retry_suppressed=overall_timeout, "
+                f"limit_seconds={error.limit_seconds:.3f}, "
+                f"error={type(error).__name__})"
+            )
+            try:
+                setattr(error, "llm_retry_suppressed", True)
+            except (AttributeError, TypeError):
+                pass
+            return False
         provider_error_code = classify_provider_error_code(error)
+        if getattr(llm, _RECOVERY_SUBMISSION_FLAG, False):
+            logger.error(
+                f"LLM {kind} 是内容审查恢复请求，禁止传输层重试 "
+                f"(retry_suppressed=moderation_recovery_submission, "
+                f"error={type(error).__name__})"
+            )
+            return False
+        if is_moderation_transport_error(error):
+            logger.error(
+                f"LLM {kind} 收到结构化内容审查结果，禁止传输层重试 "
+                f"(retry_suppressed=upstream_moderation, "
+                f"error={type(error).__name__})"
+            )
+            return False
         if is_permanent_provider_error(error):
             logger.error(
                 f"LLM {kind} 永久性供应商错误，不重试 "
@@ -348,53 +465,66 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
                 f"error={type(error).__name__})"
             )
             return False
-        if attempt < max_retries:
+        if attempt < effective_max_retries:
             delay = delays[attempt]
             logger.warning(
                 f"LLM {kind} 失败，将重试 "
-                f"(attempt {attempt + 1}/{max_retries}, "
+                f"(attempt {attempt + 1}/{effective_max_retries}, "
                 f"delay={delay}s, error={type(error).__name__})"
                 "; provider_usage_status=unavailable_on_failed_attempt"
             )
             return True
-        logger.error(
-            f"LLM {kind} 失败，已耗尽所有重试 "
-            f"(max_retries={max_retries}, error={type(error).__name__})"
-            "; provider_usage_status=unavailable_on_failed_attempt"
-        )
+        if effective_max_retries > 0:
+            logger.error(
+                f"LLM {kind} 失败，已耗尽所有重试 "
+                f"(max_retries={effective_max_retries}, error={type(error).__name__})"
+                "; provider_usage_status=unavailable_on_failed_attempt"
+            )
         return False
 
+    async def _backoff(clock: DeadlineClock, delay: float) -> None:
+        # The sleep coroutine is created here so tests can patch this module's
+        # asyncio.sleep. The deadline bounds only this wait, not later cleanup.
+        await clock.bound(asyncio.sleep(delay))
+
     async def ainvoke_with_retry(input, *args, **kwargs):
+        effective_max_retries = 0 if _SUPPRESS_WRAPPER_RETRY.get() else max_retries
+        clock = DeadlineClock(invocation_limit_seconds(llm))
         last_error = None
-        for attempt in range(max_retries + 1):
+        for attempt in range(effective_max_retries + 1):
             tracker = _StreamingCallbackTracker()
             tracked_args, tracked_kwargs = _tracked_ainvoke_arguments(
                 args,
                 kwargs,
                 tracker,
             )
+            token = activate_clock(clock)
             try:
-                return await original_ainvoke(
-                    input,
-                    *tracked_args,
-                    **tracked_kwargs,
-                )
-            except Exception as e:
-                last_error = e
-                partial_stream_emitted = tracker.chunk_count > 0
-                _mark_failed_provider_usage(
-                    e,
-                    partial_stream_emitted=partial_stream_emitted,
-                )
-                if not _should_retry_provider_error(
-                    e,
-                    kind="ainvoke",
-                    attempt=attempt,
-                    partial_stream_emitted=partial_stream_emitted,
-                    extra=f", chunks={tracker.chunk_count}",
-                ):
-                    raise
-                await asyncio.sleep(delays[attempt])
+                try:
+                    return await original_ainvoke(
+                        input,
+                        *tracked_args,
+                        **tracked_kwargs,
+                    )
+                except Exception as e:
+                    last_error = e
+                    partial_stream_emitted = tracker.chunk_count > 0
+                    _mark_failed_provider_usage(
+                        e,
+                        partial_stream_emitted=partial_stream_emitted,
+                    )
+                    if not _should_retry_provider_error(
+                        e,
+                        kind="ainvoke",
+                        attempt=attempt,
+                        effective_max_retries=effective_max_retries,
+                        partial_stream_emitted=partial_stream_emitted,
+                        extra=f", chunks={tracker.chunk_count}",
+                    ):
+                        raise
+            finally:
+                deactivate_clock(token)
+            await _backoff(clock, delays[attempt])
         raise last_error
 
     object.__setattr__(llm, 'ainvoke', ainvoke_with_retry)
@@ -403,14 +533,29 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
     original_astream = llm.astream
 
     async def astream_with_retry(input, *args, **kwargs):
+        effective_max_retries = 0 if _SUPPRESS_WRAPPER_RETRY.get() else max_retries
+        clock = DeadlineClock(invocation_limit_seconds(llm))
         last_error = None
-        for attempt in range(max_retries + 1):
+        stream_end = object()
+        for attempt in range(effective_max_retries + 1):
             yielded_chunk = False
+            stream = aiter(original_astream(input, *args, **kwargs))
             try:
-                async for chunk in original_astream(input, *args, **kwargs):
+                while True:
+                    # Drop the clock context before yield so the caller's
+                    # post-chunk work cannot see or extend this deadline.
+                    token = activate_clock(clock)
+                    try:
+                        try:
+                            chunk = await anext(stream)
+                        except StopAsyncIteration:
+                            chunk = stream_end
+                    finally:
+                        deactivate_clock(token)
+                    if chunk is stream_end:
+                        return
                     yielded_chunk = True
                     yield chunk
-                return  # 流正常完成
             except Exception as e:
                 last_error = e
                 _mark_failed_provider_usage(
@@ -425,10 +570,15 @@ def _wrap_llm_with_retry(llm: BaseChatModel, retry_config: dict) -> BaseChatMode
                     e,
                     kind="astream",
                     attempt=attempt,
+                    effective_max_retries=effective_max_retries,
                     partial_stream_emitted=yielded_chunk,
                 ):
                     raise
-                await asyncio.sleep(delays[attempt])
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+            await _backoff(clock, delays[attempt])
         raise last_error
 
     object.__setattr__(llm, 'astream', astream_with_retry)
@@ -477,8 +627,61 @@ class DeferredChatModel:
         yield from self._resolve().stream(*args, **kwargs)
 
     async def astream(self, *args, **kwargs):
-        async for chunk in self._resolve().astream(*args, **kwargs):
-            yield chunk
+        stream = aiter(self._resolve().astream(*args, **kwargs))
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
+
+
+# Installed openai 2.44.0 AsyncResponses.create rejects these names, and
+# LangChain 1.3.3 does not convert them. max_tokens, reasoning_effort,
+# response_format, and verbosity stay because that version maps them.
+_RESPONSES_UNSUPPORTED_PARAMETERS = (
+    "presence_penalty",
+    "frequency_penalty",
+    "logit_bias",
+)
+
+
+def _omit_unsupported_responses_parameters(
+    kwargs: dict[str, Any],
+    *,
+    model_id: str,
+) -> None:
+    """去掉 Responses 客户端上 SDK 会拒绝、且 Core 可能写入的字段。
+
+    只处理构造参数、model_kwargs 和 extra_body 这三处入口。
+    model_kwargs 和 extra_body 先浅拷贝，再从副本删除字段。
+    调用方原来的嵌套字典保持不变，未知键也留在副本里。
+    Chat Completions 不调用这个函数。警告只写参数名和模型标识。
+    """
+    _omit_named_responses_parameters(kwargs, model_id=model_id)
+    for holder_name in ("model_kwargs", "extra_body"):
+        holder = kwargs.get(holder_name)
+        if isinstance(holder, dict):
+            copied = dict(holder)
+            _omit_named_responses_parameters(copied, model_id=model_id)
+            kwargs[holder_name] = copied
+
+
+def _omit_named_responses_parameters(
+    mapping: dict[str, Any],
+    *,
+    model_id: str,
+) -> None:
+    for name in _RESPONSES_UNSUPPORTED_PARAMETERS:
+        if name not in mapping:
+            continue
+        mapping.pop(name)
+        logger.warning(
+            "Responses API 忽略不支持的参数 %s，model=%s",
+            name,
+            model_id,
+        )
 
 
 def create_llm(
@@ -488,6 +691,7 @@ def create_llm(
     model_params: dict | None = None,
     provider_retries_enabled: bool = True,
     request_fingerprint: str | None = None,
+    moderation_recovery: dict | None = None,
     **kwargs,
 ) -> BaseChatModel:
     """
@@ -502,6 +706,8 @@ def create_llm(
         provider_retries_enabled: 是否启用 SDK 与 Core Provider 传输重试；探针等一次性调用应关闭
         request_fingerprint: Workflow 节点 LLM 子会话的不透明 SHA-256 路由身份；
             未提供时不发送 X-DeterminFlow-Request-Fingerprint
+        moderation_recovery: 上一次上游审查留下的最小恢复记录。仅在本次请求同时
+            携带合法 workflow fingerprint 时，把来源 ID 和原因写入请求头。
         **kwargs: 传递给 Provider 客户端的额外参数
 
     Returns:
@@ -513,15 +719,12 @@ def create_llm(
 
     # 第一阶段：解析为标准 "provider_id:model_name" 格式（无递归）
     resolved = _resolve_model_override(model_override, model_manager)
+    _reject_cli_agent_model(resolved, model_manager)
 
     # 第二阶段：由 Provider Adapter 构造对应协议的客户端
     provider_id, model_name, api_key, base_url, provider_config = _resolve_provider_config(
         resolved, model_manager
     )
-    if not provider_retries_enabled:
-        # LangChain clients have their own SDK retry policy in addition to the
-        # Core wrapper below. One-shot callers must disable both layers.
-        kwargs["max_retries"] = 0
     try:
         api_format = model_manager.get_provider_api_format(provider_id, model_name)
         client_base_url = model_manager.get_provider_client_base_url(
@@ -537,11 +740,21 @@ def create_llm(
         model_params,
         kwargs,
     )
+    # Core owns the 3-attempt schedule. The SDK retry count stays at zero so
+    # those attempts are not multiplied. Explicit shorter caller timeouts were
+    # already capped into these bounds and are not widened.
+    timeout_bounds = resolve_model_timeout_bounds(kwargs)
+    assign_request_timeouts(kwargs, timeout_bounds, api_format=api_format)
     _apply_request_fingerprint_headers(kwargs, request_fingerprint)
+    recovery_submission = apply_submitted_recovery_headers(
+        kwargs,
+        moderation_recovery,
+        fingerprint_present=bool(str(request_fingerprint or "").strip()),
+    )
 
     logger.info(
         f"使用 ModelManager 配置: provider={provider_id}, model={model_name}, "
-        f"base_url={base_url}, thinking={merged_params.get('thinking_enabled')}, "
+        f"thinking={merged_params.get('thinking_enabled')}, "
         f"temperature={merged_params.get('temperature')}"
     )
 
@@ -564,7 +777,11 @@ def create_llm(
     else:
         if api_format == "openai_responses":
             kwargs["use_responses_api"] = True
-        llm = ChatOpenAI(
+            _omit_unsupported_responses_parameters(
+                kwargs,
+                model_id=f"{provider_id}:{model_name}",
+            )
+        llm = UsageSafeChatOpenAI(
             model=model_name,
             api_key=api_key,
             base_url=client_base_url,
@@ -572,6 +789,20 @@ def create_llm(
             **kwargs,
         )
 
+    # 稳定身份只保留 provider_id:model_name，不把 api_key 或 base_url 附在实例上。
+    attach_resolved_model_id(llm, resolved)
+    if recovery_submission:
+        object.__setattr__(llm, _RECOVERY_SUBMISSION_FLAG, True)
+    object.__setattr__(llm, MODEL_TIMEOUT_ATTR, timeout_bounds)
+    if api_format == "anthropic":
+        install_anthropic_transport_timeout(llm, timeout_bounds)
+    # The deadline sits inside metering. Its timer ends before metering's
+    # finally reports usage, and it does not stay active across yield.
+    wrap_llm_with_invocation_deadline(llm)
+    wrap_llm_with_execution_budget(llm)
+    # Metering sits inside transport retry and outside the token budget, so each
+    # provider attempt is recorded once.
+    wrap_llm_with_model_call_metering(llm)
     if provider_retries_enabled:
         retry_config = model_manager.get_retry_config()
         _wrap_llm_with_retry(llm, retry_config)

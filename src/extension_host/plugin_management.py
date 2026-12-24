@@ -525,7 +525,8 @@ class PluginManagement:
             "settings": settings,
             "config_present": config_present,
             "page_url": page_url,
-            "processes": list(status.get("processes", [])),
+            # 界面的插件详情页直接读这个列表的长度，字段要在。
+            "processes": [],
         }
 
     def _desired_manifest(self, plugin_id: str) -> ExtensionManifest:

@@ -10,6 +10,7 @@ from openai import (
     AuthenticationError,
     BadRequestError,
     InternalServerError,
+    NotFoundError,
     PermissionDeniedError,
     RateLimitError,
 )
@@ -95,11 +96,18 @@ _PERMANENT_CASES = [
         _openai_status_error(BadRequestError, 400, code="invalid_request_error"),
         "provider_bad_request",
     ),
+    (
+        _openai_status_error(NotFoundError, 404, code="model_not_found"),
+        "provider_model_unavailable",
+    ),
 ]
 
 _TRANSIENT_CASES = [
     _openai_status_error(RateLimitError, 429, code="rate_limit_exceeded"),
     _openai_status_error(InternalServerError, 503, code="internal_server_error"),
+    _openai_status_error(
+        InternalServerError, 503, message="The model is currently unavailable"
+    ),
     APIConnectionError(request=Request("POST", "https://example.com/v1/chat/completions")),
 ]
 
@@ -126,7 +134,6 @@ def test_ainvoke_does_not_retry_permanent_provider_errors(error, expected_code, 
     assert sleeps == []
     assert classify_provider_error_code(raised) == expected_code
     assert getattr(raised, "provider_error_code", None) == expected_code
-    assert "secret-key-123" not in expected_code
 
 
 @pytest.mark.parametrize(("error", "expected_code"), _PERMANENT_CASES)

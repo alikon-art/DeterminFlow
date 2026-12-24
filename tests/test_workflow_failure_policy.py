@@ -53,11 +53,13 @@ def test_workflow_node_failure_policy_defaults_and_round_trip() -> None:
     assert serialized["auto_retry_count"] == 3
     assert serialized["auto_retry_interval_seconds"] == 15
     assert serialized["fail_auto_skip"] is True
-    assert "output_repair_max_count" not in serialized
+    assert serialized["output_repair_max_count"] == 3
     assert "retry_empty_output_in_session" not in serialized
     assert "max_reject_count" not in serialized
 
 
+# Retry count and interval each have lower/upper bounds and reject bool/text.
+# Repair count has a lower bound and rejects bool, fractional and text input.
 @pytest.mark.parametrize(
     ("field", "value", "expected_fragment"),
     [
@@ -69,6 +71,10 @@ def test_workflow_node_failure_policy_defaults_and_round_trip() -> None:
         ("auto_retry_interval_seconds", 86_401, "自动重试间隔"),
         ("auto_retry_interval_seconds", False, "自动重试间隔"),
         ("auto_retry_interval_seconds", "soon", "自动重试间隔"),
+        ("output_repair_max_count", -1, "原会话修正次数"),
+        ("output_repair_max_count", True, "原会话修正次数"),
+        ("output_repair_max_count", 1.5, "原会话修正次数"),
+        ("output_repair_max_count", "many", "原会话修正次数"),
     ],
 )
 def test_workflow_node_failure_policy_validation_rejects_invalid_values(
@@ -220,6 +226,18 @@ def test_retry_budget_precedes_auto_skip() -> None:
     assert automatic_retries_remaining(node, exhausted) == 0
     assert can_auto_retry(node, exhausted) is False
     assert should_auto_skip(node, exhausted) is True
+
+
+def test_task_execution_budget_exhaustion_is_not_auto_retried() -> None:
+    node = WorkflowNode(auto_retry_count=3, fail_auto_skip=True)
+    state = NodeExecutionState(
+        status="failed",
+        automatic_retry_count=0,
+        error="[task_execution_budget_exhausted] 已用调用 1 达到上限 1",
+    )
+
+    assert can_auto_retry(node, state) is False
+    assert should_auto_skip(node, state) is True
 
 
 def test_begin_attempt_freezes_original_inputs_and_increments_total_attempts() -> None:

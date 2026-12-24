@@ -31,7 +31,7 @@ class SkillCategory(str, Enum):
 class Skill:
     """
     Skill 定义模型
-
+    
     Attributes:
         id: 唯一标识符（通常为文件名，如 "python_best_practices"）
         name: 显示名称
@@ -134,7 +134,7 @@ class Skill:
         scope = str(data.get("scope") or "").strip().lower()
         if scope not in {"all", "workflow"}:
             scope = "workflow" if data.get("workflow_only", False) else "all"
-
+        
         return cls(
             id=data["id"],
             name=data["name"],

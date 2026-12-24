@@ -11,7 +11,6 @@ from src.extension_api.models import (
     ExtensionHeaderStatus,
     ExtensionManifest,
     ExtensionPage,
-    ExtensionProcess,
 )
 from src.plugin_system.models import (
     validate_plugin_id,
@@ -48,19 +47,6 @@ def _string(
     if required and not value:
         raise ValueError(f"缺少非空 {context}.{field_name}")
     return value
-
-
-def _positive_number(
-    table: dict[str, Any],
-    field_name: str,
-    default: float,
-    *,
-    context: str,
-) -> float:
-    value = table.get(field_name, default)
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{context}.{field_name} 必须是正数")
-    return float(value)
 
 
 def _optional_int(
@@ -103,80 +89,14 @@ def _validate_api_endpoint(value: str, *, field_name: str) -> str:
     return value
 
 
-def _parse_processes(data: Any) -> tuple[ExtensionProcess, ...]:
-    if data is None:
-        return ()
-    if not isinstance(data, list):
-        raise ValueError("[[processes]] 必须是 TOML table 数组")
-
-    result: list[ExtensionProcess] = []
-    seen: set[str] = set()
-    for index, raw in enumerate(data):
-        context = f"processes[{index}]"
-        if not isinstance(raw, dict):
-            raise ValueError(f"{context} 必须是 TOML table")
-        process_id = _string(
-            raw,
-            "id",
-            required=True,
-            context=context,
-        )
-        if process_id in seen:
-            raise ValueError(f"重复 process ID: {process_id}")
-        seen.add(process_id)
-
-        command = raw.get("command")
-        if (
-            not isinstance(command, list)
-            or not command
-            or any(not isinstance(item, str) or not item for item in command)
-        ):
-            raise ValueError(f"{context}.command 必须是非空字符串数组")
-
-        environment = raw.get("environment", {})
-        if not isinstance(environment, dict) or any(
-            not isinstance(key, str) or not isinstance(value, str)
-            for key, value in environment.items()
-        ):
-            raise ValueError(f"{context}.environment 必须是字符串映射")
-
-        working_directory = _validate_relative_path(
-            _string(raw, "working_directory", default=".", context=context),
-            field_name=f"{context}.working_directory",
-        )
-        result.append(
-            ExtensionProcess(
-                process_id=process_id,
-                command=tuple(command),
-                working_directory=working_directory,
-                environment=dict(environment),
-                healthcheck_url=_string(
-                    raw,
-                    "healthcheck_url",
-                    context=context,
-                ),
-                start_timeout_seconds=_positive_number(
-                    raw,
-                    "start_timeout_seconds",
-                    30,
-                    context=context,
-                ),
-                stop_timeout_seconds=_positive_number(
-                    raw,
-                    "stop_timeout_seconds",
-                    10,
-                    context=context,
-                ),
-            )
-        )
-    return tuple(result)
-
-
 def parse_extension_manifest(manifest_path: Path) -> ExtensionManifest:
     """Parse one extension.toml into the stable runtime contract."""
     manifest_path = Path(manifest_path).resolve()
     with manifest_path.open("rb") as handle:
         data = tomllib.load(handle)
+
+    if data.get("processes"):
+        raise ValueError("社区版不提供这项扩展面：插件后台进程（[[processes]]）")
 
     extension_data = data.get("extension", {})
     if not isinstance(extension_data, dict):
@@ -411,7 +331,6 @@ def parse_extension_manifest(manifest_path: Path) -> ExtensionManifest:
         settings_schema=settings_schema,
         page=page,
         header_status=header_status,
-        processes=_parse_processes(data.get("processes")),
         settings_title=settings_title,
         settings_description=settings_description,
         settings_order=settings_order,

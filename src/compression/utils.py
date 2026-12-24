@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 
 from langchain_core.messages import BaseMessage, SystemMessage, AIMessage, HumanMessage, ToolMessage
 
-from src.core.utils import estimate_tokens
+from src.core.token_count import apply_coefficient, coefficient_for, count_message, count_messages
 
 
 def get_message_role(msg: BaseMessage) -> str:
@@ -30,42 +30,40 @@ def get_message_role(msg: BaseMessage) -> str:
         return msg.type if hasattr(msg, "type") else "unknown"
 
 
-def _msg_content_tokens(msg: BaseMessage) -> int:
-    """计算单条消息的 token 数"""
-    content = msg.content if isinstance(msg.content, str) else str(msg.content or "")
-    return estimate_tokens(content)
+def message_tokens(msg: BaseMessage, model: str | None = None) -> int:
+    """单条消息按实际发送内容的估算 token（中位系数）。"""
+    return apply_coefficient(count_message(msg), coefficient_for(model))
 
 
 def estimate_messages_tokens(
     messages: List[BaseMessage],
     *,
+    model: str | None = None,
     include_system: bool = True,
-    include_tool_calls: bool = True,
 ) -> int:
-    """统一估算消息列表的 token 数。
+    """统一估算消息列表的 token 数（o200k 本地计数 × 模型中位系数）。
+
+    按实际发送的内容计数：正文、工具调用、工具结果 ID 和每条消息的结构开销。
 
     Args:
         messages: 消息列表
-        include_system: 是否包含 SystemMessage 的 token（checker 跳过，transcript 包含）
-        include_tool_calls: 是否计算 AIMessage.tool_calls 的 token（checker 计算，transcript 不计算）
+        model: "provider_id:model_name"；为空时使用默认模型的系数
+        include_system: 是否计入 SystemMessage
 
     Returns:
         总 token 数
     """
-    total = 0
-    for msg in messages:
-        if not include_system and isinstance(msg, SystemMessage):
-            continue
-        total += _msg_content_tokens(msg)
-        if include_tool_calls and isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
-            for tc in msg.tool_calls:
-                total += estimate_tokens(str(tc.get("args", "")))
-    return total
+    selected = [
+        msg for msg in messages
+        if include_system or not isinstance(msg, SystemMessage)
+    ]
+    return apply_coefficient(count_messages(selected), coefficient_for(model))
 
 
 def calc_compression_stats(
     original_messages: List[BaseMessage],
     compressed_messages: List[BaseMessage],
+    model: str | None = None,
 ) -> Dict[str, Any]:
     """
     计算压缩前后通用统计信息。
@@ -80,8 +78,13 @@ def calc_compression_stats(
     original_count = len(original_messages)
     compressed_count = len(compressed_messages)
 
-    original_tokens = sum(_msg_content_tokens(msg) for msg in original_messages)
-    compressed_tokens = sum(_msg_content_tokens(msg) for msg in compressed_messages)
+    coefficient = coefficient_for(model)
+    original_tokens = apply_coefficient(
+        sum(count_message(msg) for msg in original_messages), coefficient
+    )
+    compressed_tokens = apply_coefficient(
+        sum(count_message(msg) for msg in compressed_messages), coefficient
+    )
 
     return {
         "original_message_count": original_count,
@@ -97,6 +100,7 @@ def calc_compression_stats(
 def calc_tool_message_stats(
     original_messages: List[BaseMessage],
     compressed_messages: List[BaseMessage],
+    model: str | None = None,
 ) -> Dict[str, Any]:
     """
     计算 ToolMessage 相关的额外统计信息，供 micro 策略使用。
@@ -107,11 +111,14 @@ def calc_tool_message_stats(
     original_tool_count = sum(1 for msg in original_messages if isinstance(msg, ToolMessage))
     compressed_tool_count = sum(1 for msg in compressed_messages if isinstance(msg, ToolMessage))
 
-    original_tool_tokens = sum(
-        _msg_content_tokens(msg) for msg in original_messages if isinstance(msg, ToolMessage)
+    coefficient = coefficient_for(model)
+    original_tool_tokens = apply_coefficient(
+        sum(count_message(msg) for msg in original_messages if isinstance(msg, ToolMessage)),
+        coefficient,
     )
-    compressed_tool_tokens = sum(
-        _msg_content_tokens(msg) for msg in compressed_messages if isinstance(msg, ToolMessage)
+    compressed_tool_tokens = apply_coefficient(
+        sum(count_message(msg) for msg in compressed_messages if isinstance(msg, ToolMessage)),
+        coefficient,
     )
 
     return {

@@ -1,0 +1,15 @@
+{
+  "langchain-core": {
+    "version": "1.4.8",
+    "source": "https://github.com/langchain-ai/langchain/blob/langchain-core%3D%3D1.4.8/LICENSE"
+  },
+  "langsmith": {
+    "version": "0.10.3",
+    "source": "https://github.com/langchain-ai/langsmith-sdk/blob/v0.10.3/LICENSE"
+  },
+  "pyte": {
+    "version": "0.8.2",
+    "file": "COPYING.GPL3",
+    "source": "https://www.gnu.org/licenses/gpl-3.0.txt"
+  }
+}

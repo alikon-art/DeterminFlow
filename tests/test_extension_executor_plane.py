@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 
 import pytest
 from fastapi import APIRouter
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.extension_api import (
     CoreRuntime,
@@ -16,7 +14,6 @@ from src.extension_api import (
     PromptContribution,
 )
 from src.extension_host import ExtensionManager, LayeredJsonConfig
-from src.plugin_system import ProcessSpec
 
 
 _EVENTS: list[str] = []
@@ -32,17 +29,6 @@ async def _executor_plane_ping():
 class _ForbiddenList(list):
     def __iter__(self):
         raise AssertionError("executor plane must not handle HTTP contributions")
-
-
-class _CountingMiddleware(BaseHTTPMiddleware):
-    inits = 0
-
-    def __init__(self, app, **kwargs):
-        type(self).inits += 1
-        super().__init__(app, **kwargs)
-
-    async def dispatch(self, request, call_next):
-        return await call_next(request)
 
 
 class _PromptProvider:
@@ -72,7 +58,6 @@ class _ExecutorPlaneExtension:
 
     def register(self, registrar) -> None:
         registrar.add_router(_test_router)
-        registrar.add_middleware(_CountingMiddleware)
         registrar.add_health_check(self._health)
         registrar.add_tool_contributor(self._tool)
         registrar.add_prompt_context_provider(_PromptProvider())
@@ -105,7 +90,6 @@ class _ExecutorPlaneExtension:
 class _ResourceContributingExtension:
     def register(self, registrar) -> None:
         registrar.add_router(_test_router)
-        registrar.add_middleware(_CountingMiddleware)
         registrar.add_health_check(self._health)
         registrar.add_tool_contributor(self._tool)
         registrar.add_prompt_context_provider(_PromptProvider())
@@ -269,10 +253,6 @@ def _controller_side_effects() -> str:
 [lifecycle]
 migrate_command = ["${PYTHON}", "-c", "open('MIGRATED','w').write('1')"]
 verify_command = ["${PYTHON}", "-c", "open('VERIFIED','w').write('1')"]
-
-[[processes]]
-id = "worker"
-command = ["${PYTHON}", "-c", "open('PROCESS_STARTED','w').write('1'); import time; time.sleep(30)"]
 """
 
 
@@ -299,7 +279,6 @@ def _manager(
 
 def _forbid_http(manager: ExtensionManager) -> None:
     manager.contributions.routers = _ForbiddenList(manager.contributions.routers)
-    manager.contributions.middleware = _ForbiddenList(manager.contributions.middleware)
     manager.contributions.health_checks = _ForbiddenList(
         manager.contributions.health_checks
     )
@@ -325,11 +304,10 @@ def _agent_store(tmp_path: Path, manager: ExtensionManager) -> LayeredJsonConfig
 def _reset_plane_globals():
     _EVENTS.clear()
     _CREATED.clear()
-    _CountingMiddleware.inits = 0
     yield
 
 
-def test_start_executor_skips_lifecycle_processes_start_health_and_http(
+def test_start_executor_skips_lifecycle_start_health_and_http(
     tmp_path: Path,
     monkeypatch,
 ):
@@ -346,14 +324,6 @@ def test_start_executor_skips_lifecycle_processes_start_health_and_http(
     _write_agents(extension_dir, "with-hook.agent")
     manager = _manager(tmp_path, ["with-hook"])
     registry = _FakeToolRegistry()
-    process_starts: list[str] = []
-    original_start = manager.process_manager.start
-
-    async def wrapped_start(owner, specs, **kwargs):
-        process_starts.append(owner)
-        return await original_start(owner, specs, **kwargs)
-
-    manager.process_manager.start = wrapped_start
     monkeypatch.setattr(
         "src.extension_host.manager.load_extension_lifecycle",
         lambda *args, **kwargs: (_ for _ in ()).throw(
@@ -366,12 +336,6 @@ def test_start_executor_skips_lifecycle_processes_start_health_and_http(
             AssertionError("lifecycle must not run on executor plane")
         ),
     )
-    monkeypatch.setattr(
-        "src.extension_host.manager.start_manifest_processes",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("manifest processes must not start on executor plane")
-        ),
-    )
     _forbid_http(manager)
 
     asyncio.run(manager.start_executor(_runtime(registry)))
@@ -380,12 +344,8 @@ def test_start_executor_skips_lifecycle_processes_start_health_and_http(
     assert manager.get_state("with-hook")["status"] == "running"
     assert "with-hook" not in manager._started_extensions
     assert _EVENTS == ["start_executor", "tool"]
-    assert _CountingMiddleware.inits == 0
-    assert process_starts == []
-    assert manager.process_manager.statuses("with-hook") == []
     assert not (extension_dir / "MIGRATED").exists()
     assert not (extension_dir / "VERIFIED").exists()
-    assert not (extension_dir / "PROCESS_STARTED").exists()
     assert registry.registered == ["executor-tool"]
     runtime = _CREATED["hook"].start_runtime
     assert runtime is not None
@@ -393,7 +353,7 @@ def test_start_executor_skips_lifecycle_processes_start_health_and_http(
     assert runtime.get_service("plugin_data_dir") == manager.plugin_data_dir / "with-hook"
 
 
-def test_start_executor_does_not_run_real_lifecycle_or_manifest_processes(
+def test_start_executor_does_not_run_real_lifecycle(
     tmp_path: Path,
 ):
     extension_dir = tmp_path / "extensions" / "side-effects"
@@ -413,8 +373,6 @@ def test_start_executor_does_not_run_real_lifecycle_or_manifest_processes(
     assert _EVENTS == []
     assert not (extension_dir / "MIGRATED").exists()
     assert not (extension_dir / "VERIFIED").exists()
-    assert not (extension_dir / "PROCESS_STARTED").exists()
-    assert manager.process_manager.statuses("side-effects") == []
 
 
 def test_start_executor_makes_loaded_resources_visible_without_runtime_hooks(
@@ -486,7 +444,6 @@ def test_start_executor_without_hook_does_not_activate_runtime_contributions(
     ) == ""
     asyncio.run(manager.notify_session_end(object()))
     assert _EVENTS == []
-    assert _CountingMiddleware.inits == 0
 
 
 def test_start_executor_hook_registers_tools_prompt_and_session_hooks(
@@ -610,7 +567,7 @@ def test_start_executor_tool_registration_failure_rolls_back(tmp_path: Path):
     assert manager.is_running("tool-extension") is False
 
 
-def test_stop_executor_revokes_tools_and_hook_without_stopping_processes(
+def test_stop_executor_revokes_tools_and_hook_without_controller_stop(
     tmp_path: Path,
 ):
     extension_dir = tmp_path / "extensions" / "with-hook"
@@ -626,44 +583,11 @@ def test_stop_executor_revokes_tools_and_hook_without_stopping_processes(
     manager = _manager(tmp_path, ["with-hook"])
     registry = _FakeToolRegistry()
     store = _agent_store(tmp_path, manager)
-    begin_stop_calls: list[str] = []
-    stop_calls: list[str] = []
-    original_begin_stop = manager.process_manager.begin_stop
-    original_stop = manager.process_manager.stop
-
-    def wrapped_begin_stop(owner):
-        begin_stop_calls.append(owner)
-        return original_begin_stop(owner)
-
-    async def wrapped_stop(owner):
-        stop_calls.append(owner)
-        return await original_stop(owner)
-
-    manager.process_manager.begin_stop = wrapped_begin_stop
-    manager.process_manager.stop = wrapped_stop
-
     async def exercise() -> None:
         await manager.start_executor(_runtime(registry))
-        await manager.process_manager.start(
-            "with-hook",
-            [
-                ProcessSpec(
-                    process_id="controller-worker",
-                    argv=(sys.executable, "-c", "import time; time.sleep(30)"),
-                    startup_timeout_seconds=2,
-                    shutdown_timeout_seconds=1,
-                )
-            ],
-        )
-        assert manager.process_manager.statuses("with-hook")[0]["status"] == "running"
-        pid = manager.process_manager.statuses("with-hook")[0]["pid"]
         assert manager.is_running("with-hook") is True
         assert set(store.load()["agents"]) == {"main", "with-hook.agent"}
         await manager.stop_executor()
-        status = manager.process_manager.statuses("with-hook")[0]
-        assert status["status"] == "running"
-        assert status["pid"] == pid
-        await manager.process_manager.stop("with-hook")
 
     asyncio.run(exercise())
 
@@ -672,8 +596,6 @@ def test_stop_executor_revokes_tools_and_hook_without_stopping_processes(
     assert set(store.load()["agents"]) == {"main"}
     assert registry.unregistered == ["with-hook"]
     assert registry.registered == []
-    assert begin_stop_calls == []
-    assert stop_calls == ["with-hook"]
     assert _EVENTS == ["start_executor", "tool", "stop_executor"]
     assert "stop" not in _EVENTS
     assert asyncio.run(

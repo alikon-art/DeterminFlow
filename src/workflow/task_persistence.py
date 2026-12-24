@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from pathlib import Path
 import time
-import uuid
 
 
 logger = logging.getLogger(__name__)
@@ -49,23 +47,11 @@ def _replace_with_retry(source: Path, target: Path) -> None:
 
 
 def write_task_state_file(task_file: Path, task_data: dict) -> None:
-    """Atomically write a Task snapshot and clean up its unique temp file."""
-    task_file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = task_file.parent / (
-        f"{task_file.stem}.{uuid.uuid4().hex[:8]}.tmp"
-    )
-    try:
-        temporary.write_text(
-            json.dumps(task_data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        _replace_with_retry(temporary, task_file)
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            logger.warning(
-                "清理任务状态临时文件失败: %s",
-                temporary,
-                exc_info=True,
-            )
+    """Durably save Task JSON before projecting its current Session holders."""
+    from src.session_index.sync import persist_source
+
+    task_file = Path(task_file)
+    data_dir = (task_file.parents[3] if task_file.parent.name == "tasks"
+                and task_file.parents[2].name == "workflows" else task_file.parent)
+    persist_source("task", task_file, task_data, data_dir=data_dir,
+                   replace=_replace_with_retry)

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.extension_host.manager import ExtensionManager
+from src.plugin_system import SourceTrustError
 from src.extension_host.source_config import (
     PluginCatalogService,
     PluginSourceConfig,
@@ -393,8 +394,8 @@ def test_community_source_is_builtin_third_party_and_not_official(
         enabled=[],
         discover_entry_points=False,
     )
-    community_url = manager.plugin_store.canonicalize_source(str(repository))[0]
-    assert community_url not in manager.plugin_store._official_sources
+    with pytest.raises(SourceTrustError, match="acknowledge_risk"):
+        manager.plugin_store.install("demo-plugin", str(repository), ref="main")
 
 
 def test_source_config_rejects_inline_http_credentials(tmp_path: Path):

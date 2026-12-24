@@ -4,7 +4,6 @@ Job CRUD + JSON 持久化
 import json
 import hashlib
 import logging
-import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -30,6 +29,12 @@ def _ensure_dirs():
 _ensure_dirs()
 
 
+class _JobSnapshot(list):
+    """List-compatible source revision retained even for an empty jobs file."""
+
+    storage_revision: int = 0
+
+
 class CronJobManager:
     """定时任务管理器：CRUD + 持久化 + 调度计算"""
 
@@ -37,11 +42,18 @@ class CronJobManager:
         """从 JSON 文件加载所有 job"""
         _ensure_dirs()
         if not JOBS_FILE.exists():
-            return []
+            self._loaded_storage_revision = 0
+            return _JobSnapshot()
         try:
             with open(JOBS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            jobs = [CronJob.from_dict(d) for d in data.get("jobs", [])]
+            from src.session_index.journal import storage_revision
+            revision = storage_revision(data)
+            jobs = _JobSnapshot(CronJob.from_dict(d) for d in data.get("jobs", []))
+            jobs.storage_revision = revision
+            self._loaded_storage_revision = revision
+            for job in jobs:
+                job._storage_revision = revision
             logger.debug(f"已加载 {len(jobs)} 个定时任务")
             return jobs
         except (json.JSONDecodeError, IOError) as e:
@@ -49,26 +61,67 @@ class CronJobManager:
             return []
 
     def save_jobs(self, jobs: list[CronJob]) -> None:
-        """持久化所有 job 到 JSON 文件（原子写入）"""
+        """Persist the complete source and its real result-receipt holders."""
+        from src.session_index.journal import PendingJournal, maintenance_lock
+
+        data_dir = JOBS_FILE.parent.parent
+        with maintenance_lock(data_dir), PendingJournal(data_dir).source_lock(JOBS_FILE):
+            self._save_jobs_locked(jobs)
+
+    def _save_jobs_locked(self, jobs: list[CronJob]) -> None:
+        from src.session_index.sync import persist_source
+
         _ensure_dirs()
+        revisions = {job._storage_revision for job in jobs if hasattr(job, "_storage_revision")}
+        if len(revisions) > 1:
+            raise OSError("Cron jobs came from different source revisions")
+        revision = getattr(jobs, "storage_revision", next(iter(revisions),
+                           getattr(self, "_loaded_storage_revision", 0)))
+        staged = [job for job in jobs if hasattr(job, "_receipt_expected_before")]
+        if staged:
+            current = {job.id: job for job in self.load_jobs()}
+            for job in staged:
+                stored = current.get(job.id)
+                before = job._receipt_expected_before
+                same = stored is not None and stored.last_result_receipt == job.last_result_receipt
+                unchanged = (stored is not None and stored.last_result_receipt == before["receipt"]
+                             and stored.completed == before["completed"] and stored.last_run_at == before["last_run_at"])
+                if not (same or unchanged):
+                    from src.cron.checkpoint_history import CronResultReceiptConflict
+                    requested = (job.last_result_receipt or {}).get("session_id", "unknown")
+                    receipt = stored.last_result_receipt if stored is not None else None
+                    latest = receipt.get("session_id", "unknown") if isinstance(receipt, dict) else "unknown"
+                    logger.warning("Cron 结果接收冲突 | job_id=%s | session_id=%s | current_session_id=%s", job.id, requested, latest)
+                    raise CronResultReceiptConflict("定时任务结果已更新，拒绝覆盖后续运行")
+            # This save replaces the whole existing jobs file. A different
+            # Job may have received a result while this tick awaited its own
+            # model; preserve that receipt even if the Job was not due here.
+            incoming = {job.id: job for job in jobs}
+            staged_ids = {job.id for job in staged}
+            for job_id in (current.keys() | incoming.keys()) - staged_ids:
+                old = incoming.get(job_id)
+                stored = current.get(job_id)
+                requested = old.last_result_receipt if old is not None else None
+                latest = stored.last_result_receipt if stored is not None else None
+                if requested != latest:
+                    from src.cron.checkpoint_history import CronResultReceiptConflict
+                    logger.warning("Cron 结果接收冲突 | job_id=%s | session_id=%s | current_session_id=%s", job_id,
+                        (requested or {}).get("session_id", "unknown"), (latest or {}).get("session_id", "unknown"))
+                    raise CronResultReceiptConflict("其他定时任务已有接收结果，拒绝覆盖")
         data = {
             "version": "1.0",
+            "storage_revision": revision,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "jobs": [job.to_dict() for job in jobs],
         }
-        tmp_path = JOBS_FILE.with_suffix(".tmp")
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(str(tmp_path), str(JOBS_FILE))
-        except IOError as e:
-            logger.error(f"保存定时任务失败: {e}")
-            # 清理可能残留的临时文件
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+            persist_source("cron", JOBS_FILE, data, data_dir=JOBS_FILE.parent.parent)
+        finally:
+            self._loaded_storage_revision = data["storage_revision"]
+            if isinstance(jobs, _JobSnapshot):
+                jobs.storage_revision = data["storage_revision"]
+            for job in jobs:
+                job._storage_revision = data["storage_revision"]
 
     def get_due_jobs(self, jobs: list[CronJob]) -> tuple[list[CronJob], list[CronJob]]:
         """找出所有到期的 enabled jobs（next_run_at <= now()）。
@@ -222,16 +275,20 @@ class CronJobManager:
         job: CronJob,
         status: str,
         output: str = "",
-    ) -> None:
+        *,
+        completed_at: datetime | None = None,
+        result_receipt: dict | None = None,
+    ) -> bool:
         """标记 job 执行完成，更新 last_run_at 和 last_status，计算 next_run_at。
 
         - 保存输出到 data/cron/output/{job_id}/{timestamp}.md
         - once 类型完成后 disable
         - repeat 达到上限后 disable
         """
-        now = datetime.now(timezone.utc)
+        now = completed_at or datetime.now(timezone.utc)
         now_iso = now.isoformat()
 
+        job.last_result_receipt = dict(result_receipt) if result_receipt is not None else None
         job.last_run_at = now_iso
         job.last_status = status
         job.completed += 1
@@ -258,9 +315,17 @@ class CronJobManager:
 
         # 保存输出到文件
         if output:
-            self._save_output(job.id, now, output)
+            return self._save_output(job.id, now, output)
+        return True
 
-    def _save_output(self, job_id: str, timestamp: datetime, output: str) -> None:
+    def output_matches(self, job_id: str, timestamp: datetime, output: str) -> bool:
+        path = CRON_OUTPUT_DIR / job_id / (timestamp.strftime("%Y%m%d_%H%M%S") + ".md")
+        try:
+            return path.read_text(encoding="utf-8") == output
+        except (OSError, UnicodeError):
+            return False
+
+    def _save_output(self, job_id: str, timestamp: datetime, output: str) -> bool:
         """保存 job 执行输出到 data/cron/output/{job_id}/{timestamp}.md"""
         _ensure_dirs()
         out_dir = CRON_OUTPUT_DIR / job_id
@@ -271,8 +336,10 @@ class CronJobManager:
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(output)
             logger.debug(f"Job {job_id} 输出已保存到 {filepath}")
+            return True
         except IOError as e:
             logger.error(f"保存 Job {job_id} 输出失败: {e}")
+            return False
 
     def get_output(self, job_id: str, limit: int = 20) -> list[dict]:
         """获取 job 的历史输出文件列表"""

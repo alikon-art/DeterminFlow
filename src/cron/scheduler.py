@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from src.agent.turn_activity import RuntimeDraining, user_turn
 from src.cron.runner import run_job
 
 if TYPE_CHECKING:
@@ -14,6 +15,33 @@ if TYPE_CHECKING:
     from src.cron.jobs import CronJobManager
 
 logger = logging.getLogger(__name__)
+
+
+def status_from_jobs(jobs, *, running: bool) -> dict:
+    """组装与 CronScheduler.get_status 相同的状态字段。"""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    due_count = len([
+        job for job in jobs
+        if job.enabled and job.next_run_at and job.next_run_at <= now_iso
+    ])
+    return {
+        "running": running,
+        "total_jobs": len(jobs),
+        "enabled_jobs": sum(1 for job in jobs if job.enabled),
+        "due_jobs": due_count,
+    }
+
+
+def stopped_scheduler_status(job_manager) -> dict:
+    """调度器未创建时的状态。running 固定为 False，任务数量仍从存储读取。"""
+    return status_from_jobs(job_manager.load_jobs(), running=False)
+
+
+async def trigger_job_now(session_mgr, job_mgr, job) -> str | None:
+    """立即执行一次 job。不要求后台调度循环已经启动。"""
+    with user_turn():
+        logger.info(f"执行 Job: {job.id} ({job.name})")
+        return await run_job(session_mgr, job_mgr, job)
 
 
 class CronScheduler:
@@ -84,31 +112,44 @@ class CronScheduler:
 
         logger.info(f"tick: {len(due)} 个到期 job")
 
+        history_sessions = []
         for job in due:
             try:
-                await self._run_job(job)
-            except Exception:
-                logger.exception(f"Job {job.id} 执行失败")
+                history_sessions.append(await self._run_job(job))
+            except RuntimeDraining:
+                # 任务保持到期状态：排空结束后按既有宽限期规则补跑或快进。
+                logger.info("运行时正在排空，本轮不触发定时任务 | job_id=%s", job.id)
+                break
+            except Exception as error:
+                if getattr(error, "code", None) == "cron_result_receipt_conflict":
+                    logger.warning("Job 结果接收冲突，保留原生结果 | job_id=%s", job.id)
+                else:
+                    logger.exception(f"Job {job.id} 执行失败")
 
         # 循环结束后统一持久化，避免多次重复序列化+磁盘写入
         try:
             self._job_mgr.save_jobs(jobs)
+            from src.cron.checkpoint_history import settle_cron_history
+            for session_id in history_sessions:
+                await settle_cron_history(self._session_mgr, session_id)
             self._jobs_cache = None  # 失效缓存，下次 get_status 重新读取
-        except Exception:
-            logger.exception("保存 jobs 失败")
+        except Exception as error:
+            if getattr(error, "code", None) == "cron_result_receipt_conflict":
+                logger.warning("jobs 保存被拒，本 tick 的结果尚未确认 | session_ids=%s", history_sessions)
+            else:
+                logger.exception("保存 jobs 失败，本 tick 的结果尚未确认")
 
-    async def _run_job(self, job) -> None:
+    async def _run_job(self, job) -> str | None:
         """执行单个 job（委托给 runner）"""
-        logger.info(f"执行 Job: {job.id} ({job.name})")
-        await run_job(self._session_mgr, self._job_mgr, job)
+        return await trigger_job_now(self._session_mgr, self._job_mgr, job)
 
-    async def run_job_now(self, job) -> None:
+    async def run_job_now(self, job) -> str | None:
         """立即触发一次 job 执行（外部调用）。
 
         注意：不修改 job.next_run_at，避免对外部调用者产生副作用。
         run_job() 内部的 mark_job_run() 会自动更新调度状态。
         """
-        await self._run_job(job)
+        return await self._run_job(job)
 
     def get_status(self) -> dict:
         """返回调度器状态快照（使用 30s TTL 缓存避免频繁磁盘读取）"""
@@ -116,15 +157,5 @@ class CronScheduler:
         if self._jobs_cache is None or (now_mono - self._jobs_cache_ts) > 30:
             self._jobs_cache = self._job_mgr.load_jobs()
             self._jobs_cache_ts = now_mono
-        jobs = self._jobs_cache
-        now_iso = datetime.now(timezone.utc).isoformat()
-        due_count = len([
-            j for j in jobs
-            if j.enabled and j.next_run_at and j.next_run_at <= now_iso
-        ])
-        return {
-            "running": self._task is not None and not self._task.done(),
-            "total_jobs": len(jobs),
-            "enabled_jobs": sum(1 for j in jobs if j.enabled),
-            "due_jobs": due_count,
-        }
+        running = self._task is not None and not self._task.done()
+        return status_from_jobs(self._jobs_cache, running=running)

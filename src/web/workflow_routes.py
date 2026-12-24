@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -14,8 +15,10 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..config import SESSIONS_DIR, WORKFLOWS_DIR
+from ..agent.session_access import access_session
 from ..workflow.definition import WorkflowDef
-from ..workflow.task_overrides import TASK_OVERRIDE_ERROR_CODES
+from .principals import web_principal
+from .resource_metadata import with_resource_access
 from .workflow_access import (
     _ensure_http_mutation_allowed,
     _ensure_workflow_writable,
@@ -31,7 +34,7 @@ from .workflow_request_models import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/workflows", tags=["workflows"])
+from .workflow_router import router
 
 
 # 变量 key 不允许以 _ 开头（保留给 _system.xxx 系统变量）
@@ -45,16 +48,6 @@ def _raise_runtime_draining(result: dict) -> None:
         status_code=503,
         detail={"code": "runtime_draining", "message": result.get("message")},
         headers={"Retry-After": str(result["retry_after_seconds"])},
-    )
-
-
-def _raise_task_override_error(result: dict) -> None:
-    error = result.get("error")
-    if error not in TASK_OVERRIDE_ERROR_CODES:
-        return
-    raise HTTPException(
-        status_code=422,
-        detail={"code": error, "message": result.get("message")},
     )
 
 
@@ -80,6 +73,16 @@ def _last_assistant_message(record: list[dict]) -> str:
         if msg.get("type") == "assistant" and msg.get("content"):
             return str(msg.get("content", ""))[:200]
     return ""
+
+
+async def _load_checkpoint_session_file(session_id: str):
+    data = _load_session_file(session_id)
+    if data and data.get("session_checkpoint"):
+        from src.agent.session import AgentSession
+        session = AgentSession.from_dict(data)
+        await session.refresh_checkpoint_projection(persist=False)
+        return session.to_dict()
+    return data
 
 
 def _session_summary_from_data(session_id: str, data: dict | None) -> dict | None:
@@ -137,10 +140,25 @@ def _validate_variable_keys(variables: list[dict]) -> None:
 # ============================================================
 
 @router.get("")
-async def list_workflows(request: Request):
-    """列出所有工作流。"""
+async def list_workflows(request: Request, include_task_stats: bool = False):
+    """列出所有工作流。
+
+    include_task_stats: also return each workflow's task total and latest task, so the page renders complete cards
+    from one request instead of one task-list request per workflow.
+    """
     mgr = _get_manager(request)
-    return mgr.list_workflows()
+    if not include_task_stats:
+        return mgr.list_workflows()
+
+    def with_task_stats() -> list[dict]:
+        workflows = mgr.list_workflows()
+        for workflow in workflows:
+            page = mgr.list_tasks(workflow["workflow_id"], sort_by="created_at", sort_order="desc", page=1, page_size=1)
+            workflow["task_total"] = page.get("total", 0)
+            workflow["latest_task"] = (page.get("tasks") or [None])[0]
+        return workflows
+
+    return await asyncio.to_thread(with_task_stats)
 
 
 @router.get("/{workflow_id}")
@@ -220,6 +238,8 @@ async def delete_workflow(workflow_id: str, request: Request):
 async def run_workflow(workflow_id: str, request: Request, body: WorkflowRunRequest = WorkflowRunRequest()):
     """启动工作流运行。可指定 from_node_id 从某节点重新开始（回滚）。"""
     mgr = _ensure_http_mutation_allowed(request, workflow_id)
+    from src.agent.session_checkpoint import checkpoint_preflight
+    await checkpoint_preflight(kind="workflow")
     result = await mgr.run_workflow(workflow_id, from_node_id=body.from_node_id)
     if not result.get("success"):
         _raise_runtime_draining(result)
@@ -244,13 +264,6 @@ async def get_workflow_status(workflow_id: str, request: Request):
     return result
 
 
-@router.get("/{workflow_id}/runs")
-async def get_run_history(workflow_id: str, request: Request, limit: int = 20):
-    """获取工作流运行历史记录。"""
-    mgr = _get_manager(request)
-    return mgr.get_run_history(workflow_id, limit=limit)
-
-
 # ============================================================
 # 任务管理 API（编辑与运行分离架构）
 # ============================================================
@@ -264,8 +277,6 @@ async def create_task(workflow_id: str, request: Request,
     mgr = _ensure_http_mutation_allowed(request, workflow_id)
     result = mgr.create_task(workflow_id, from_node_id=body.from_node_id,
                               parameter_values=body.parameter_values,
-                              node_model_overrides=body.node_model_overrides,
-                              node_model_params_overrides=body.node_model_params_overrides,
                               disabled_node_ids=body.disabled_node_ids,
                               scheme_id=body.scheme_id,
                               selected_node_ids=body.selected_node_ids,
@@ -273,7 +284,6 @@ async def create_task(workflow_id: str, request: Request,
     if result is None:
         raise HTTPException(status_code=404, detail="工作流不存在")
     _raise_runtime_draining(result)
-    _raise_task_override_error(result)
     return result
 
 
@@ -282,6 +292,8 @@ async def run_task(workflow_id: str, task_id: str, request: Request,
                    body: WorkflowRunRequest = WorkflowRunRequest()):
     """启动一个已创建的任务。"""
     mgr = _ensure_http_mutation_allowed(request, workflow_id)
+    from src.agent.session_checkpoint import checkpoint_preflight
+    await checkpoint_preflight(kind="workflow")
     result = await mgr.run_task(workflow_id, task_id, from_node_id=body.from_node_id)
     if not result.get("success"):
         _raise_runtime_draining(result)
@@ -399,7 +411,7 @@ async def get_task_sessions(workflow_id: str, task_id: str, request: Request):
             "session_found": False,
         }
         if session_id:
-            session_data = _load_session_file(session_id)
+            session_data = await _load_checkpoint_session_file(session_id)
             session_summary = _session_summary_from_data(session_id, session_data)
             if session_summary:
                 entry["session_found"] = True
@@ -417,7 +429,7 @@ async def get_task_sessions(workflow_id: str, task_id: str, request: Request):
 
     main_session = None
     if main_session_id:
-        main_session = _session_summary_from_data(main_session_id, _load_session_file(main_session_id))
+        main_session = _session_summary_from_data(main_session_id, await _load_checkpoint_session_file(main_session_id))
 
     return {
         "workflow_id": workflow_id,
@@ -517,6 +529,14 @@ async def get_node_messages(workflow_id: str, task_id: str, node_id: str, reques
     result = mgr.get_node_messages(workflow_id, task_id, node_id)
     if result is None:
         raise HTTPException(status_code=404, detail="任务或节点不存在")
+    session_id = result.get("session_id")
+    manager = getattr(mgr, "_session_manager", None)
+    if session_id and manager is not None:
+        session = access_session(manager, session_id, principal=web_principal(request), check_entry=False)
+        refresh = getattr(session, "refresh_checkpoint_projection", None)
+        if refresh is not None:
+            await refresh(persist=False)
+            result = mgr.get_node_messages(workflow_id, task_id, node_id)
     return result
 
 
@@ -527,14 +547,13 @@ async def get_node_messages(workflow_id: str, task_id: str, node_id: str, reques
 @router.get("/agent-types/list")
 async def list_agent_types(request: Request):
     """列出可用的 Agent 类型（供前端画布节点库）。
-
+    
     返回每个 agent 类型的信息，包括其 prompt template 的自定义变量块声明。
     """
     from src.agent.definition import list_available_sub_session_types, get_agent_definition
-    from src.prompts.manager import PromptManager
-
+    
     pm = getattr(request.app.state, "prompt_manager", None)
-
+    
     types = []
     for at in list_available_sub_session_types():
         ad = get_agent_definition(at)
@@ -542,7 +561,7 @@ async def list_agent_types(request: Request):
             "agent_type": at,
             "description": ad.description if ad else "",
         }
-
+        
         # 获取该 agent 的 prompt template 的自定义变量块声明
         if ad and ad.prompt_template and pm:
             try:
@@ -552,9 +571,9 @@ async def list_agent_types(request: Request):
                 agent_info["template_variables"] = []
         else:
             agent_info["template_variables"] = []
-
+        
         types.append(agent_info)
-    return types
+    return with_resource_access(types, getattr(request.app.state, "agent_config_manager", None), "agents", "agents", "agent_type")
 
 
 # ============================================================
@@ -575,7 +594,7 @@ async def list_node_types(request: Request):
 @router.get("/{workflow_id}/visible-variables")
 async def get_visible_variables(workflow_id: str, request: Request):
     """获取指定工作流的可见变量列表（供子流程节点填参使用）。
-
+    
     可见变量定义：source_type="input" 且 hidden!=true 的变量。
     返回每个变量的 key、name、type、default、required、description、options。
     """
@@ -712,6 +731,8 @@ async def update_task_variables(workflow_id: str, task_id: str,
 async def start_pre_running_task(workflow_id: str, task_id: str, request: Request):
     """从预启动状态正式启动任务执行。仅对 pre_running 状态的任务有效。"""
     mgr = _ensure_http_mutation_allowed(request, workflow_id)
+    from src.agent.session_checkpoint import checkpoint_preflight
+    await checkpoint_preflight(kind="workflow")
     result = await mgr.start_pre_running_task(workflow_id, task_id)
     if not result.get("success"):
         _raise_runtime_draining(result)
@@ -723,7 +744,6 @@ async def start_pre_running_task(workflow_id: str, task_id: str, request: Reques
 # 脚本文件管理 API
 # ============================================================
 
-_SCRIPT_NAME_RE = re.compile(r"^[\w][\w\-]*$")
 
 def _get_script_path(workflow_id: str, script_name: str, script_type: str = "shell") -> Path:
     """构建脚本文件路径，含安全校验。"""
@@ -793,199 +813,21 @@ async def delete_script(workflow_id: str, script_name: str,
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"删除脚本失败: {e}")
 
-
-# ============================================================
-# 全局任务历史 API（跨工作流）
-# ============================================================
-
-tasks_router = APIRouter(prefix="/api", tags=["tasks"])
-
-
-# ============================================================
-# 脚本库 API（data/script-library/）
-# ============================================================
-
-import shutil
-from src.workflow.script_library import get_script_library
-
-
-@router.get("/script-library/groups")
-async def list_script_library_groups(request: Request):
-    """列出脚本库所有分组（子目录名）。"""
-    return get_script_library().list_groups()
-
-
-@router.get("/script-library/scripts")
-async def list_script_library_scripts(request: Request, group: str = ""):
-    """列出脚本库所有脚本（含分组信息），可按分组过滤。
-
-    返回格式：[{group: "utils", name: "deploy", script_type: "shell"}, ...]
-    """
-    return get_script_library().list_scripts(group)
-
-
-@router.get("/script-library/{group}/{script_name}/script")
-async def get_library_script_content(group: str, script_name: str,
-                                      request: Request, type: str = "shell"):
-    """读取脚本库脚本文件内容。"""
-    if not _SCRIPT_NAME_RE.match(script_name):
-        raise HTTPException(status_code=400, detail=f"脚本名包含非法字符: {script_name}")
-    ext_map = {"shell": "sh", "python": "py"}
-    if type not in ext_map:
-        raise HTTPException(status_code=400, detail=f"不支持的脚本类型: {type}")
-    ext = ext_map[type]
-    try:
-        location = get_script_library().resolve_file(group, script_name, f"{script_name}.{ext}")
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"非法的脚本库路径: {group}/{script_name}")
-    if location is None:
-        return {"content": "", "exists": False}
-    script_path = location.directory / f"{script_name}.{ext}"
-    try:
-        content = script_path.read_text(encoding="utf-8")
-        return {"content": content, "exists": True}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"读取脚本失败: {e}")
-
-
-class LibraryScriptUpdateRequest(BaseModel):
-    content: str = Field(description="脚本内容")
-
-
-@router.put("/script-library/{group}/{script_name}/script")
-async def update_library_script_content(group: str, script_name: str,
-                                         request: Request, body: LibraryScriptUpdateRequest,
-                                         type: str = "shell"):
-    """创建/更新脚本库脚本文件。"""
-    if not _SCRIPT_NAME_RE.match(script_name):
-        raise HTTPException(status_code=400, detail=f"脚本名包含非法字符: {script_name}")
-    ext_map = {"shell": "sh", "python": "py"}
-    if type not in ext_map:
-        raise HTTPException(status_code=400, detail=f"不支持的脚本类型: {type}")
-    ext = ext_map[type]
-    try:
-        script_dir = get_script_library().writable_directory(group, script_name)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"非法的脚本库路径: {group}/{script_name}")
-    script_path = script_dir / f"{script_name}.{ext}"
-    script_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        script_path.write_text(body.content, encoding="utf-8")
-        return {"success": True, "message": f"脚本已保存: {script_path}"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"保存脚本失败: {e}")
-
-
-@router.delete("/script-library/{group}/{script_name}")
-async def delete_library_script(group: str, script_name: str,
-                                 request: Request):
-    """删除脚本库脚本（含整个子目录）。"""
-    if not _SCRIPT_NAME_RE.match(script_name):
-        raise HTTPException(status_code=400, detail=f"脚本名包含非法字符: {script_name}")
-    catalog = get_script_library()
-    try:
-        script_dir = catalog.writable_directory(group, script_name)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"非法的脚本库路径: {group}/{script_name}")
-    if not script_dir.exists():
-        return {"success": True, "message": "脚本不存在"}
-    try:
-        shutil.rmtree(script_dir)
-        # 如果分组目录为空，也清理它
-        group_dir = catalog.writable_group(group)
-        if group_dir.exists() and not any(group_dir.iterdir()):
-            group_dir.rmdir()
-        return {"success": True, "message": f"脚本已删除: {group}/{script_name}"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"删除脚本失败: {e}")
-
-
-@router.get("/script-library/{group}/{script_name}/meta")
-async def get_library_script_meta(group: str, script_name: str,
-                                   request: Request):
-    """读取脚本库脚本的 SCRIPT.md 元信息。"""
-    try:
-        location = get_script_library().resolve_file(group, script_name, "SCRIPT.md")
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"非法的脚本库路径: {group}/{script_name}")
-    if location is None:
-        return {"content": "", "exists": False}
-    meta_path = location.directory / "SCRIPT.md"
-    try:
-        content = meta_path.read_text(encoding="utf-8")
-        return {"content": content, "exists": True}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"读取元信息失败: {e}")
-
-
-class LibraryMetaUpdateRequest(BaseModel):
-    content: str = Field(description="SCRIPT.md 内容")
-
-
-@router.put("/script-library/{group}/{script_name}/meta")
-async def update_library_script_meta(group: str, script_name: str,
-                                      request: Request, body: LibraryMetaUpdateRequest):
-    """更新脚本库脚本的 SCRIPT.md 元信息。"""
-    try:
-        script_dir = get_script_library().writable_directory(group, script_name)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"非法的脚本库路径: {group}/{script_name}")
-    script_dir.mkdir(parents=True, exist_ok=True)
-    meta_path = script_dir / "SCRIPT.md"
-    try:
-        meta_path.write_text(body.content, encoding="utf-8")
-        return {"success": True, "message": f"元信息已保存: {meta_path}"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"保存元信息失败: {e}")
-
-
-@router.delete("/script-library/{group}")
-async def delete_library_group(group: str, request: Request):
-    """删除脚本库分组（仅当分组为空时允许）。"""
-    try:
-        group_dir = get_script_library().writable_group(group)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"非法的脚本库分组: {group}")
-    if not group_dir.exists():
-        return {"success": True, "message": "分组不存在"}
-    if any(group_dir.iterdir()):
-        raise HTTPException(status_code=400, detail="分组不为空，请先删除组内所有脚本")
-    try:
-        group_dir.rmdir()
-        return {"success": True, "message": f"分组已删除: {group}"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"删除分组失败: {e}")
-
-
-@tasks_router.get("/tasks")
-async def list_all_tasks(request: Request,
-                         status: str = "",
-                         search: str = "",
-                         sort_by: str = "created_at",
-                         sort_order: str = "desc",
-                         page: int = 1,
-                         page_size: int = 20,
-                         workflow_id: str = "",
-                         main_session_id: str = ""):
-    """列出全部工作流的所有任务（全局任务历史），支持筛选/排序/搜索/分页。
-
-    Query params:
-        status: 状态过滤
-        search: 搜索关键词（匹配名称/task_id/模板名称/workflow_id）
-        sort_by: 排序字段（created_at/started_at/completed_at/status/name/workflow_name）
-        sort_order: asc 或 desc
-        page / page_size: 分页
-        workflow_id: 按工作流过滤（可选）
-        main_session_id: 按任务所属 Main 会话过滤（可选）
-    """
-    mgr = _get_manager(request)
-    return mgr.list_all_tasks(
-        status=status,
-        search=search,
-        sort_by=sort_by,
-        sort_order=sort_order,
-        page=page,
-        page_size=page_size,
-        workflow_id=workflow_id,
-        main_session_id=main_session_id,
-    )
+# 脚本库路由在导入时注册到 router 上，必须放在上面的路由定义之后。
+from .workflow_script_library_routes import (
+    _SCRIPT_NAME_RE,
+    tasks_router,
+    list_script_library_groups,
+    list_script_library_scripts,
+    get_library_script_content,
+    LibraryScriptUpdateRequest,
+    update_library_script_content,
+    delete_library_script,
+    get_library_script_meta,
+    LibraryMetaUpdateRequest,
+    update_library_script_meta,
+    delete_library_group,
+    list_all_tasks,
+    shutil,
+    get_script_library,
+)

@@ -1,25 +1,28 @@
-"""
-AgentNode — 工作流 Agent 节点插件。
-
-为每个 Agent 节点创建独立的子会话，注入工作流上下文，
-等待 Agent 通过 complete_node_task 工具通知完成。
-"""
+"""AgentNode 创建工作流子会话，注入上下文并等待完成信号。"""
 from __future__ import annotations
 
+from functools import partial
 import asyncio
 import json
 import logging
 import time
 
 from src.config import WORKFLOW_NODE_TIMEOUT_SECONDS
+from src.agent.session_errors import workflow_agent_failure_info
 from src.workflow.json_output import detect_output_format
 from src.workflow.output_validation import validate_agent_output
 from src.workflow.output_repair import prepare_json_file_output
 
 from .base import BaseNodePlugin, NodeContext, NodeResult
 from ..definition import resolve_placeholders
-from ..failure_policy import RECOVERY_REISSUE_TRIGGER
+from ..failure_policy import AUTO_RETRY_TRIGGER, RECOVERY_REISSUE_TRIGGER
+from src.core.moderation_recovery import (
+    mark_recovery_submitted,
+    settle_node_recovery,
+)
 from ..variable_resolution import resolve_workspace_file_path
+from ..retry_context import append_validation_retry, validation_context
+from .agent_cancellation import abandon_timed_out_agent
 
 logger = logging.getLogger(__name__)
 
@@ -32,172 +35,47 @@ class AgentNode(BaseNodePlugin):
 
     @property
     def params_schema(self) -> list[dict]:
-        return [
-            {
-                "key": "agent_type",
-                "label": "Agent 类型",
-                "type": "select",
-                "required": True,
-                "default": "default",
-                "description": "选择执行此节点的 Agent 类型",
-                # options 由前端从 /api/workflows/agent-types/list 动态加载
-            },
-            {
-                "key": "label",
-                "label": "节点名称",
-                "type": "text",
-                "required": False,
-                "default": "",
-                "description": "节点在画布上的显示名称",
-            },
-            {
-                "key": "system_prompt_template",
-                "label": "System Prompt 补充",
-                "type": "textarea",
-                "required": False,
-                "default": "",
-                "description": "注入到 system prompt 的额外指令，支持 {{key}} 占位符",
-            },
-            {
-                "key": "first_message",
-                "label": "首条任务消息",
-                "type": "textarea",
-                "required": True,
-                "default": "",
-                "description": "发送给 Agent 的第一条消息（任务描述），支持 {{key}} 占位符",
-            },
-            {
-                "key": "auto_flow",
-                "label": "自动流转",
-                "type": "boolean",
-                "required": False,
-                "default": False,
-                "description": "开启后 Agent 输出完成即视为成功，无需调用 complete_node_task",
-            },
-            {
-                "key": "enable_complete_node_task",
-                "label": "注入 complete_node_task 工具",
-                "type": "boolean",
-                "required": False,
-                "default": True,
-                "description": "关闭后 Agent 无法显式调用完成/失败工具",
-            },
-            {
-                "key": "enable_reject_upstream",
-                "label": "注入 reject_upstream 工具",
-                "type": "boolean",
-                "required": False,
-                "default": False,
-                "description": "开启后 Agent 可以拒绝上游节点的产出，触发工作流回滚重试",
-            },
-            {
-                "key": "output_variable",
-                "label": "最后输出加载为变量",
-                "type": "text",
-                "required": False,
-                "default": "",
-                "description": "开启后，Agent 最后一轮回复文本将写入此变量，供后续节点通过 {{变量名}} 引用",
-            },
-            {
-                "key": "require_non_empty_output",
-                "label": "要求 LLM 输出非空",
-                "type": "boolean",
-                "required": False,
-                "default": False,
-                "description": "开启后，最后一条 LLM 输出为空时节点失败，并进入节点自动重试策略",
-            },
-            {
-                "key": "json_output_field",
-                "label": "JSON 字段路径",
-                "type": "text",
-                "required": False,
-                "default": "",
-                "description": "可选，例如 body 或 data.chapters.0.body；需与最小字数同时配置",
-            },
-            {
-                "key": "json_output_field_min_chars",
-                "label": "JSON 字段最小字数",
-                "type": "text",
-                "required": False,
-                "default": "0",
-                "description": "指定字符串字段的字数必须严格大于此值；0 表示关闭",
-            },
-            {
-                "key": "save_output_to_file",
-                "label": "保存最后输出到文件",
-                "type": "boolean",
-                "required": False,
-                "default": False,
-                "description": "开启后，Agent 最后一轮回复文本将保存到指定文件。路径支持 workspace 内绝对路径、相对路径和 {{key}} 占位符",
-            },
-            {
-                "key": "output_file_path",
-                "label": "文件路径",
-                "type": "text",
-                "required": False,
-                "default": "",
-                "description": "保存路径。推荐相对路径；绝对路径仅允许位于当前 workspace 内。支持 {{key}} 占位符",
-            },
-            {
-                "key": "output_format",
-                "label": "输出格式",
-                "type": "select",
-                "required": False,
-                "default": "",
-                "description": "可选 text/json/markdown。留空时 .json 文件自动视为 json",
-                "options": [
-                    {"label": "自动", "value": ""},
-                    {"label": "文本", "value": "text"},
-                    {"label": "JSON", "value": "json"},
-                    {"label": "Markdown", "value": "markdown"},
-                ],
-            },
-            {
-                "key": "json_repair_policy",
-                "label": "JSON 修复策略",
-                "type": "select",
-                "required": False,
-                "default": "",
-                "description": "JSON 输出校验失败时的处理策略。留空时 .json 文件默认 safe_repair_then_retry",
-                "options": [
-                    {"label": "自动", "value": ""},
-                    {"label": "不处理", "value": "none"},
-                    {"label": "只校验", "value": "validate_only"},
-                    {"label": "安全修复", "value": "safe_repair"},
-                    {"label": "安全修复后重试", "value": "safe_repair_then_retry"},
-                    {"label": "仅重试", "value": "retry_only"},
-                ],
-            },
-            {
-                "key": "model_override",
-                "label": "模型覆盖",
-                "type": "select",
-                "required": False,
-                "default": "",
-                "description": "覆盖此节点使用的模型（格式 provider_id:model_name），留空则使用 Agent 类型的默认模型。支持 {{key}} 占位符",
-                # options 由前端从 /api/models/list 动态加载
-            },
-        ]
+        from .agent_schema import params_schema
+        return params_schema()
 
-    async def execute(self, ctx: NodeContext) -> NodeResult:
+    async def execute(self, ctx: NodeContext, *, repair_feedback: str | None = None) -> NodeResult:
         """执行 Agent 节点：创建子会话 → 等待完成 → 可选审批。"""
         sm = ctx.session_manager
         node_def = ctx.node_def
         pv = ctx.parameter_values
         workflow_id = ctx.workflow_id
+        from ..checkpoint_recovery import checkpointed_session
+        resume_session = (
+            checkpointed_session(ctx.node_state.session_id)
+            if repair_feedback is None and ctx.node_state.next_attempt_trigger == RECOVERY_REISSUE_TRIGGER
+            else None
+        )
 
         # 变量替换（含嵌套引用 + 文件变量读取）
         variables = ctx.definition.variables
         shared_ws = str(ctx.shared_ws) if ctx.shared_ws else ""
-        resolved_agent_type = await resolve_placeholders(node_def.agent_type, pv, variables, shared_ws)
-        resolved_system_prompt = await resolve_placeholders(node_def.system_prompt_template, pv, variables, shared_ws)
-        resolved_first_message = await resolve_placeholders(node_def.first_message, pv, variables, shared_ws)
+        from ..output_artifacts import OUTPUT_CLEANUP_ERROR_PREFIX, clear_output_before_attempt
+
+        try:
+            if resume_session is None and repair_feedback is None:
+                await clear_output_before_attempt(node_def, pv, shared_ws, variables)
+        except (OSError, ValueError) as exc:
+            return NodeResult(status="failed", error=f"{OUTPUT_CLEANUP_ERROR_PREFIX} 输出文件清理失败: {exc}")
+        resolved_agent_type = resolved_system_prompt = resolved_first_message = ""
+        if repair_feedback is None:
+            resolved_agent_type = await resolve_placeholders(node_def.agent_type, pv, variables, shared_ws)
+            resolved_system_prompt = await resolve_placeholders(node_def.system_prompt_template, pv, variables, shared_ws)
+            resolved_first_message = await resolve_placeholders(node_def.first_message, pv, variables, shared_ws)
+            resolved_first_message = append_validation_retry(
+                resolved_first_message, node_def, ctx.node_state,
+            )
 
         # 读取节点配置
         auto_flow = getattr(node_def, "auto_flow", False)
         enable_complete_node_task = getattr(node_def, "enable_complete_node_task", True)
         output_var_key = getattr(node_def, "output_variable", "")
         enable_reject_upstream = getattr(node_def, "enable_reject_upstream", False)
+        disable_compression = getattr(node_def, "disable_compression", False) is True
         save_output_to_file = getattr(node_def, "save_output_to_file", False)
         output_file_path_raw = getattr(node_def, "output_file_path", "")
         require_non_empty_output = getattr(
@@ -208,20 +86,20 @@ class AgentNode(BaseNodePlugin):
             node_def, "json_output_field_min_chars", 0,
         )
         model_override_raw = getattr(node_def, "model_override", "")
-        model_override = (await resolve_placeholders(model_override_raw, pv, variables, shared_ws)) if model_override_raw else None
+        model_override = (await resolve_placeholders(model_override_raw, pv, variables, shared_ws)) if model_override_raw and repair_feedback is None else None
         from ..task_overrides import MODEL_PARAMS_OVERRIDE_KEY
 
-        model_params_override = (node_def.node_params or {}).get(
+        # 旧 Task 快照里残留的模型参数覆盖不生效。它的冻结哈希含这份覆盖，无法再核对。
+        has_legacy_params_override = bool((node_def.node_params or {}).get(
             MODEL_PARAMS_OVERRIDE_KEY
-        )
-        if not isinstance(model_params_override, dict):
-            model_params_override = {}
+        ))
 
         # 新 Task 在快照中冻结 Agent prompt/model 运行身份。每次创建新的
         # sub session 前重新核验，防止长任务中途配置漂移。
         from ..runtime_guards import RUNTIME_GUARD_KEY, RUNTIME_GUARD_SCHEMA
 
-        runtime_guard = (node_def.node_params or {}).get(RUNTIME_GUARD_KEY)
+        runtime_guard = (node_def.node_params or {}).get(RUNTIME_GUARD_KEY) if repair_feedback is None else None
+        effective_agent_type = resolved_agent_type
         if runtime_guard is not None:
             if not isinstance(runtime_guard, dict) or runtime_guard.get(
                 "schema_version"
@@ -235,21 +113,9 @@ class AgentNode(BaseNodePlugin):
             expected_sha256 = runtime_guard.get(
                 "effective_agent_definition_sha256"
             )
-            expected_model_params_sha256 = runtime_guard.get(
-                "model_params_override_sha256"
-            )
-            from ..runtime import effective_agent_definition_sha256
-
-            model_params_guard_mismatch = (
-                expected_model_params_sha256
-                != effective_agent_definition_sha256(model_params_override)
-                if expected_model_params_sha256 is not None
-                else bool(model_params_override)
-            )
             if (
                 expected_agent_type != resolved_agent_type
                 or expected_model_override != (model_override or "")
-                or model_params_guard_mismatch
                 or not expected_sha256
             ):
                 return NodeResult(
@@ -266,11 +132,10 @@ class AgentNode(BaseNodePlugin):
                     error="SessionManager 未提供 Agent 运行身份核验器",
                 )
             try:
-                verifier(
+                effective_agent_type = verifier(
                     resolved_agent_type,
-                    expected_sha256=expected_sha256,
+                    expected_sha256=None if has_legacy_params_override else expected_sha256,
                     model_override=model_override,
-                    model_params_override=model_params_override,
                 )
             except Exception as exc:
                 logger.error(
@@ -281,7 +146,7 @@ class AgentNode(BaseNodePlugin):
                 return NodeResult(status="failed", error=str(exc))
 
         # 读取并解析自定义变量块（template_values）
-        raw_template_vars = (node_def.node_params or {}).get("template_values", {})
+        raw_template_vars = (node_def.node_params or {}).get("template_values", {}) if repair_feedback is None else {}
         # 兼容两种格式：前端保存的 JSON 字符串 或 直接传入的 dict
         if isinstance(raw_template_vars, str):
             try:
@@ -301,15 +166,84 @@ class AgentNode(BaseNodePlugin):
 
         # 完成信号
         completion_event = asyncio.Event()
-        completion_result = {"summary": "", "status": "success", "error": ""}
+        completion_result = {
+            "summary": "",
+            "status": "success",
+            "error": "",
+            "moderation_recovery": None,
+        }
+        node_result = NodeResult
+        recovered_snapshot = None
+        def freeze_result_turn(session_id):
+            nonlocal node_result
+            if node_result is NodeResult:
+                from ..checkpoint_results import checkpoint_result_turn
+                turn = ((recovered_snapshot.values.get("metadata") or {}).get("checkpoint_turn_id")
+                        if recovered_snapshot is not None else checkpoint_result_turn(sm, session_id))
+                extras = {}
+                if recovered_snapshot is not None:
+                    extras["token_usage_calls"] = (recovered_snapshot.values.get("session_usage") or {}).get("token_usage_calls", [])
+                node_result = partial(NodeResult, checkpoint_turn_id=turn, **extras)
+                ctx.node_state.checkpoint_turn_id = turn
         _complete_called = False  # 标记 complete_node_task 是否已显式调用
         approval_requested = False
+        # 超时退出后关掉本节点回调和审批等待，避免迟到结果覆盖终态。
+        node_closed = {"value": False}
+        approval_task_box: dict[str, asyncio.Task | None] = {"task": None}
+        approval_wait: dict[str, asyncio.Event | None] = {"event": None}
+        recovery_submission = None
+        if (
+            repair_feedback is None
+            and ctx.node_state.next_attempt_trigger == AUTO_RETRY_TRIGGER
+            and workflow_id
+            and ctx.task_id
+            and node_def.id
+        ):
+            recovery_submission = mark_recovery_submitted(
+                ctx.node_state.moderation_recovery
+            )
+
+        def _observed_recovery(session_id: str) -> dict | None:
+            session = self._resolve_session(sm, session_id)
+            observed = getattr(session, "moderation_recovery", None) if session else None
+            if isinstance(observed, dict):
+                return observed
+            return None
+
+        def completion_error_info(session_id: str, error: str) -> dict:
+            session = self._resolve_session(sm, session_id) if recovered_snapshot is None else None
+            delivered = getattr(session, "_workflow_completion_error", None)
+            return workflow_agent_failure_info(error=error,
+                error_info=delivered[1] if delivered and delivered[0] == error else None)
+
+        def _remember_completion(session_id: str, summary: str, status: str, error: str) -> None:
+            observed = _observed_recovery(session_id)
+            settled = settle_node_recovery(
+                recovery_submission or ctx.node_state.moderation_recovery,
+                observed,
+                submitted=recovery_submission is not None,
+                success=status == "success",
+            )
+            if status != "success" and settled:
+                summary = ""
+            completion_result["summary"] = summary
+            completion_result["status"] = status
+            completion_result["error"] = error
+            completion_result["error_info"] = completion_error_info(session_id, error) if status != "success" else {}
+            completion_result["moderation_recovery"] = settled
 
         async def handle_approval(summary: str, status: str, error: str) -> None:
             nonlocal completion_result
+            if node_closed["value"]:
+                return
             approval_error = await self._handle_approval(
                 ctx, summary, status, error, completion_event, sm,
+                closed=lambda: node_closed["value"],
+                wait_slot=approval_wait,
+                feedback_start=reset_feedback_turn,
             )
+            if node_closed["value"]:
+                return
             if approval_error:
                 completion_result = {
                     "summary": summary,
@@ -317,59 +251,142 @@ class AgentNode(BaseNodePlugin):
                     "error": approval_error,
                 }
 
-        def request_approval(summary: str, status: str, error: str) -> None:
+        def reset_feedback_turn():
+            nonlocal node_result, _complete_called, approval_requested, recovered_snapshot
+            node_result = NodeResult
+            recovered_snapshot = None
+            _complete_called = False
+            approval_requested = False
+
+        def request_approval(summary: str, status: str, error: str, error_info: dict) -> None:
             nonlocal approval_requested, completion_result
-            if approval_requested:
+            if node_closed["value"] or approval_requested:
                 return
             approval_requested = True
+            if node_closed["value"]:
+                return
             completion_result = {
                 "summary": summary,
                 "status": status,
                 "error": error,
+                "error_info": error_info if status != "success" else {},
             }
-            asyncio.create_task(handle_approval(summary, status, error))
+            task = asyncio.create_task(handle_approval(summary, status, error))
+            approval_task_box["task"] = task
+            if node_closed["value"]:
+                task.cancel()
 
         def on_node_complete(session_id: str, summary: str, status: str, error: str):
-            nonlocal _complete_called, completion_result
+            nonlocal _complete_called
+            if node_closed["value"]:
+                return
+            freeze_result_turn(session_id)
             _complete_called = True
-            if ctx.needs_approval:
-                request_approval(summary, status, error)
+            moderated_failure = status != "success" and (
+                recovery_submission is not None
+                or _observed_recovery(session_id) is not None
+            )
+            if ctx.needs_approval and (repair_feedback is None or status == "success") and not moderated_failure:
+                request_approval(summary, status, error, completion_error_info(session_id, error))
             else:
-                completion_result = {"summary": summary, "status": status, "error": error}
-                # 不在此处 set completion_event，因为 LLM 在调用
-                # complete_node_task 后可能还会生成一条最终回复。
-                # 由 on_auto_complete 在 graph 完全结束后统一设置。
+                _remember_completion(session_id, summary, status, error)
+                # 最终回复可能还没结束，由 on_auto_complete 统一发完成信号。
                 self._push_node_status(workflow_id, node_def.id, session_id, summary, status, error)
 
         def on_auto_complete(session_id: str, summary: str, status: str, error: str):
             """graph 完全结束后触发（_auto_first_message 的 finally 块中调用）。"""
-            nonlocal _complete_called, completion_result
+            nonlocal _complete_called
+            if node_closed["value"]:
+                return
+            freeze_result_turn(session_id)
             logger.debug(
                 "[AGENT-NODE] on_auto_complete 触发: node=%s, session=%s, status=%s",
                 node_def.id, session_id, status,
             )
-            if ctx.needs_approval:
+            moderated_failure = status != "success" and (
+                recovery_submission is not None or _observed_recovery(session_id) is not None
+            )
+            if ctx.needs_approval and (repair_feedback is None or status == "success") and not moderated_failure:
                 if not _complete_called:
                     _complete_called = True
-                    request_approval(summary, status, error)
+                    request_approval(summary, status, error, completion_error_info(session_id, error))
                 return
-            if _complete_called:
+            if _complete_called and (repair_feedback is None or status == "success") and not moderated_failure:
                 # on_node_complete 已存储结果，只需触发事件
                 completion_event.set()
                 return
             _complete_called = True
-            completion_result = {"summary": summary, "status": status, "error": error}
+            _remember_completion(session_id, summary, status, error)
             completion_event.set()
-            self._push_node_status(workflow_id, node_def.id, session_id, summary, status, error)
+            self._push_node_status(
+                workflow_id,
+                node_def.id,
+                session_id,
+                completion_result["summary"],
+                completion_result["status"],
+                completion_result["error"],
+            )
 
+        if resume_session is not None:
+            from src.agent.checkpoint_native_turns import find_workflow_turn, native_graph_complete
+            from src.agent.session_checkpoint import CheckpointNotResumable
+            try:
+                recovered = await find_workflow_turn(resume_session, ctx.node_state,
+                    workflow_id=workflow_id, task_id=ctx.task_id, node_id=node_def.id)
+            except CheckpointNotResumable as error:
+                return NodeResult(status="failed", session_id=resume_session.session_id,
+                    checkpoint_turn_id=ctx.node_state.checkpoint_turn_id,
+                    token_usage=ctx.node_state.token_usage, token_usage_calls=ctx.node_state.token_usage_calls,
+                    error=f"checkpoint_resume_required: {error}")
+            if recovered is not None and (recovered.values.get("metadata") or {}).get("checkpoint_turn_id") != (resume_session.session_checkpoint or {}).get("turn_id"):
+                if not native_graph_complete(recovered):
+                    return NodeResult(status="failed", session_id=resume_session.session_id,
+                                      error="checkpoint_resume_required: 历史轮次尚未完成")
+                recovered_snapshot = recovered
         reissuing_approval = (
             ctx.needs_approval
             and ctx.node_state.next_attempt_trigger == RECOVERY_REISSUE_TRIGGER
             and bool(ctx.node_state.session_id)
             and bool(ctx.node_state.summary)
+            and resume_session is None
         )
-        if reissuing_approval:
+        if repair_feedback is not None:
             session_id = ctx.node_state.session_id
+            session = self._resolve_session(sm, session_id)
+            if session is None:
+                return NodeResult(status="failed", error="原会话修正失败: Agent Session 不存在")
+            try:
+                from .agent_feedback import start_output_repair
+                async with asyncio.timeout(WORKFLOW_NODE_TIMEOUT_SECONDS):
+                    await start_output_repair(
+                        ctx, session, repair_feedback,
+                        on_node_complete=on_node_complete, on_auto_complete=on_auto_complete,
+                    )
+            except asyncio.CancelledError:
+                await abandon_timed_out_agent(sm, session_id, resolve_session=self._resolve_session,
+                    closed=node_closed, approval_task_box=approval_task_box, approval_wait=approval_wait)
+                raise
+            except asyncio.TimeoutError:
+                await abandon_timed_out_agent(sm, session_id, resolve_session=self._resolve_session,
+                    closed=node_closed, approval_task_box=approval_task_box, approval_wait=approval_wait)
+                return NodeResult(status="failed", session_id=session_id, error="原会话修正准备超时",
+                                  checkpoint_turn_id=ctx.node_state.checkpoint_turn_id)
+            except Exception as exc:
+                node_closed["value"] = True
+                return NodeResult(status="failed", session_id=session_id, error=str(exc),
+                                  error_info=workflow_agent_failure_info(exception=exc),
+                                  checkpoint_turn_id=ctx.node_state.checkpoint_turn_id)
+        elif recovered_snapshot is not None:
+            # Historical delivery reads native values only. Never reconfigure,
+            # project, or save the Session that now displays another turn.
+            from src.agent.checkpoint_native_turns import completion_calls, snapshot_output
+            session_id = resume_session.session_id
+            for args in completion_calls(recovered_snapshot):
+                on_node_complete(session_id, args.get("summary", ""), args.get("status", "success"), args.get("error") or "")
+            on_auto_complete(session_id, snapshot_output(recovered_snapshot), "success", "")
+        elif reissuing_approval:
+            session_id = ctx.node_state.session_id
+            node_result = partial(NodeResult, checkpoint_turn_id=ctx.node_state.checkpoint_turn_id)
             completion_result = {
                 "summary": ctx.node_state.summary,
                 "status": "success",
@@ -383,10 +400,15 @@ class AgentNode(BaseNodePlugin):
         else:
             # 创建子会话
             try:
+                from src.agent.checkpoint_native_turns import workflow_recipient
+                if recovery_submission is not None:
+                    ctx.node_state.moderation_recovery = recovery_submission
+                    if ctx.checkpoint:
+                        await ctx.checkpoint()
                 result = await sm.create_sub_session(
                     task_description=resolved_first_message,
                     custom_prompt=resolved_system_prompt,
-                    agent_type=resolved_agent_type,
+                    agent_type=resolved_agent_type if resume_session else effective_agent_type,
                     workspace_path=str(ctx.shared_ws) if ctx.shared_ws else None,
                     is_workflow_node=True,
                     on_node_complete=on_node_complete,
@@ -397,27 +419,47 @@ class AgentNode(BaseNodePlugin):
                     node_id=node_def.id,
                     auto_flow=auto_flow,
                     enable_complete_node_task=enable_complete_node_task,
+                    disable_compression=disable_compression,
                     on_auto_complete=on_auto_complete,
                     template_vars=resolved_template_vars or None,
                     on_reject_upstream=(
                         ctx.on_reject_upstream if enable_reject_upstream else None
                     ),
                     model_override=model_override,
-                    model_params_override=model_params_override,
                     input_snapshot=(
                         ctx.node_state.input_snapshot
                         if ctx.node_state.input_snapshot
                         else dict(ctx.parameter_values)
                     ),
+                    moderation_recovery=recovery_submission,
+                    checkpoint_recipient=workflow_recipient(ctx),
+                    **({"resume_session_id": resume_session.session_id} if resume_session else {}),
                 )
             except Exception as e:
                 logger.exception(f"Agent 节点 {node_def.id} 创建子会话失败")
-                return NodeResult(status="failed", error=str(e))
+                return NodeResult(
+                    status="failed",
+                    error=str(e),
+                    error_info=workflow_agent_failure_info(exception=e),
+                    moderation_recovery=settle_node_recovery(
+                        recovery_submission or ctx.node_state.moderation_recovery,
+                        None,
+                        submitted=recovery_submission is not None,
+                        success=False,
+                    ),
+                )
 
             if not result.get("success"):
                 return NodeResult(
                     status="failed",
                     error=result.get("message", "创建子会话失败"),
+                    error_info=workflow_agent_failure_info(error_info={"code": result.get("error")}),
+                    moderation_recovery=settle_node_recovery(
+                        recovery_submission or ctx.node_state.moderation_recovery,
+                        None,
+                        submitted=recovery_submission is not None,
+                        success=False,
+                    ),
                 )
 
             session_id = result["session_id"]
@@ -428,7 +470,6 @@ class AgentNode(BaseNodePlugin):
                 "[AGENT-NODE] 子会话已创建: node=%s, session=%s, task_id=%s",
                 node_def.id, session_id, ctx.task_id,
             )
-
         # 等待常规执行或恢复后的审批结果（带超时）。
         try:
             timeout = WORKFLOW_NODE_TIMEOUT_SECONDS
@@ -437,22 +478,74 @@ class AgentNode(BaseNodePlugin):
                 node_def.id, session_id, ctx.task_id, timeout,
             )
             wait_start = time.time()
-            await asyncio.wait_for(completion_event.wait(), timeout=timeout)
+            if repair_feedback is None:
+                await asyncio.wait_for(completion_event.wait(), timeout=timeout)
+            else:
+                async with asyncio.timeout(timeout):
+                    await completion_event.wait()
             wait_elapsed = time.time() - wait_start
             logger.debug(
                 "[AGENT-NODE] completion_event 被唤醒: node=%s, session=%s, task=%s, 等待时长=%.1fs",
                 node_def.id, session_id, ctx.task_id, wait_elapsed,
             )
         except asyncio.TimeoutError:
+            await abandon_timed_out_agent(
+                sm,
+                session_id,
+                resolve_session=self._resolve_session,
+                closed=node_closed,
+                approval_task_box=approval_task_box,
+                approval_wait=approval_wait,
+            )
             node_token_usage = self._get_session_token_usage(sm, session_id)
-            return NodeResult(
-                status="failed", error=f"节点执行超时 ({timeout}秒)",
+            from ..checkpoint_recovery import pending_checkpoint_failure
+            session = self._resolve_session(sm, session_id)
+            checkpoint_error = await pending_checkpoint_failure(session)
+            input_error = getattr(session, "current_input_not_received_error", lambda: None)()
+            if input_error is not None:
+                from src.agent.session_errors import workflow_agent_failure_error
+                checkpoint_error = workflow_agent_failure_error(session_status=session.status, exception=input_error)
+            return node_result(
+                status="failed", error=checkpoint_error or f"节点执行超时 ({timeout}秒)",
                 session_id=session_id,
                 token_usage=node_token_usage,
+                moderation_recovery=settle_node_recovery(
+                    recovery_submission or ctx.node_state.moderation_recovery,
+                    _observed_recovery(session_id),
+                    submitted=recovery_submission is not None,
+                    success=False,
+                ),
             )
-
+        except asyncio.CancelledError:
+            await abandon_timed_out_agent(sm, session_id, resolve_session=self._resolve_session,
+                closed=node_closed, approval_task_box=approval_task_box, approval_wait=approval_wait)
+            raise
+        node_closed["value"] = True
         # 从 session 读取累计 token 消耗
-        node_token_usage = self._get_session_token_usage(sm, session_id)
+        node_token_usage = ((recovered_snapshot.values.get("session_usage") or {}).get("token_usage_cumulative")
+                            if recovered_snapshot is not None else self._get_session_token_usage(sm, session_id))
+        from ..checkpoint_recovery import pending_checkpoint_failure
+        checkpoint_error = (None if recovered_snapshot is not None
+                            else await pending_checkpoint_failure(self._resolve_session(sm, session_id)))
+        if checkpoint_error:
+            return node_result(
+                status="failed", error=checkpoint_error, session_id=session_id,
+                token_usage=node_token_usage,
+                moderation_recovery=completion_result.get("moderation_recovery") or {},
+            )
+        recovery_field = completion_result.get("moderation_recovery")
+        if completion_result["status"] != "success" and recovery_field:
+            try:
+                await clear_output_before_attempt(node_def, pv, shared_ws, variables)
+            except (OSError, ValueError) as exc:
+                return node_result(
+                    status="failed",
+                    error=f"{OUTPUT_CLEANUP_ERROR_PREFIX} 输出文件清理失败: {exc}",
+                    session_id=session_id,
+                    outputs={},
+                    token_usage=node_token_usage,
+                    moderation_recovery=recovery_field,
+                )
 
         validation_enabled = bool(
             require_non_empty_output
@@ -461,7 +554,8 @@ class AgentNode(BaseNodePlugin):
         )
         validated_output = ""
         if completion_result["status"] == "success" and validation_enabled:
-            validated_output = self._get_latest_ai_message(sm, session_id)
+            validated_output = (snapshot_output(recovered_snapshot) if recovered_snapshot is not None
+                                else self._get_latest_ai_message(sm, session_id))
             validation = validate_agent_output(
                 validated_output,
                 require_non_empty=require_non_empty_output,
@@ -474,7 +568,7 @@ class AgentNode(BaseNodePlugin):
                     f" field_path={validation.field_path}"
                     if validation.field_path else ""
                 )
-                return NodeResult(
+                return node_result(
                     summary=completion_result["summary"],
                     status="failed",
                     error=(
@@ -484,23 +578,28 @@ class AgentNode(BaseNodePlugin):
                     session_id=session_id,
                     outputs={},
                     token_usage=node_token_usage,
+                    moderation_recovery={},
+                    output_retry_context=validation_context(
+                        node_def, ctx.node_state, validated_output,
+                        f"[{error_code}]{field_path}: {validation.error}",
+                    ),
                 )
-
         # 构建 NodeResult，提取输出变量
         outputs: dict[str, str] = {}
         if output_var_key and completion_result["status"] == "success":
             last_msg = (
                 validated_output if validation_enabled
+                else snapshot_output(recovered_snapshot) if recovered_snapshot is not None
                 else self._get_latest_ai_message(sm, session_id)
             )
             if last_msg:
                 outputs[output_var_key] = last_msg
-
         # ---- 保存最后输出到文件 ----
         if save_output_to_file and output_file_path_raw and completion_result["status"] == "success":
             last_msg_for_file = outputs.get(output_var_key) if output_var_key else \
                 (
                     validated_output if validation_enabled
+                    else snapshot_output(recovered_snapshot) if recovered_snapshot is not None
                     else self._get_latest_ai_message(sm, session_id)
                 )
             if last_msg_for_file:
@@ -523,17 +622,21 @@ class AgentNode(BaseNodePlugin):
                             node_params=node_def.node_params,
                             output_file_path=str(file_path),
                         )
-                        node_token_usage = self._get_session_token_usage(
-                            sm, session_id,
-                        )
+                        if recovered_snapshot is None:
+                            node_token_usage = self._get_session_token_usage(sm, session_id)
                         if not json_result["success"]:
-                            return NodeResult(
+                            return node_result(
                                 summary=completion_result["summary"],
                                 status="failed",
                                 error=json_result.get("error", "JSON 输出校验失败"),
                                 session_id=session_id,
                                 outputs={},
                                 token_usage=node_token_usage,
+                                moderation_recovery={},
+                                output_retry_context=validation_context(
+                                    node_def, ctx.node_state, last_msg_for_file,
+                                    json_result.get("error", "JSON 输出校验失败"),
+                                ),
                             )
                         output_text = json_result["text"]
                         json_meta = json_result.get("meta", {})
@@ -558,22 +661,24 @@ class AgentNode(BaseNodePlugin):
                         )
                 except ValueError as e:
                     # 占位符解析失败
-                    return NodeResult(
+                    return node_result(
                         summary=completion_result["summary"],
                         status="failed",
                         error=f"保存输出文件路径占位符解析失败: {e}",
                         session_id=session_id,
                         outputs={},
+                        moderation_recovery={},
                     )
                 except Exception as e:
                     # IO 错误
                     logger.exception(f"保存LLM输出到文件失败: {e}")
-                    return NodeResult(
+                    return node_result(
                         summary=completion_result["summary"],
                         status="failed",
                         error=f"保存输出文件失败: {e}",
                         session_id=session_id,
                         outputs={},
+                        moderation_recovery={},
                     )
             else:
                 error = (
@@ -581,22 +686,25 @@ class AgentNode(BaseNodePlugin):
                     "但没有最终 AI 输出可保存"
                 )
                 logger.error(error)
-                return NodeResult(
+                return node_result(
                     summary=completion_result["summary"],
                     status="failed",
                     error=error,
                     session_id=session_id,
                     outputs={},
                     token_usage=node_token_usage,
+                    moderation_recovery={},
                 )
 
-        return NodeResult(
+        return node_result(
             summary=completion_result["summary"],
             status="completed" if completion_result["status"] == "success" else "failed",
             error=completion_result.get("error", ""),
+            error_info=completion_result.get("error_info", {}),
             session_id=session_id,
             outputs=outputs,
             token_usage=node_token_usage,
+            moderation_recovery=completion_result.get("moderation_recovery"),
         )
 
     async def _prepare_json_output(
@@ -644,11 +752,7 @@ class AgentNode(BaseNodePlugin):
 
     @staticmethod
     def _get_session_token_usage(sm, session_id: str) -> dict | None:
-        """从已完成的 session 读取累计 token 使用数据。
-
-        Returns:
-            dict: 按 model_id 分组的累计 token 数据，无数据时返回 None
-        """
+        """读取已完成会话按模型累计的 token 用量，缺失时返回 None。"""
         session = AgentNode._resolve_session(sm, session_id)
         if not session or not hasattr(session, "get_cumulative_token_usage"):
             return None
@@ -691,26 +795,39 @@ class AgentNode(BaseNodePlugin):
     async def _handle_approval(
         self, ctx: NodeContext, summary: str, status: str, error: str,
         completion_event: asyncio.Event, sm,
+        *,
+        closed=None,
+        wait_slot: dict | None = None,
+        feedback_start=None,
     ) -> str | None:
         """向 workflow-main 发送审批请求，等待 approve_node 工具调用。"""
         from src.workflow.prompt_injector import build_workflow_summary_for_approval
         from src.workflow.engine import get_current_engine
 
+        def _timed_out() -> bool:
+            return bool(closed and closed())
+
+        async def _fail_if_open(reason: str) -> str | None:
+            if _timed_out():
+                return None
+            return await self._fail_approval_delivery(
+                ctx, summary, completion_event, reason,
+            )
+
         engine = get_current_engine()
         if engine is None:
-            return await self._fail_approval_delivery(
-                ctx,
-                summary,
-                completion_event,
-                "WorkflowEngine 未初始化",
-            )
+            return await _fail_if_open("WorkflowEngine 未初始化")
         approval_key = (ctx.workflow_id, ctx.task_id, ctx.node_def.id)
         approval_event = asyncio.Event()
+        if wait_slot is not None:
+            wait_slot["event"] = approval_event
         engine._pending_approvals[approval_key] = approval_event
         engine._approval_results[approval_key] = {}
 
         result_: dict = {}
         try:
+            if _timed_out():
+                return None
             ctx.node_state.status = "waiting_approval"
             ctx.node_state.summary = summary if status == "success" else error
             if ctx.checkpoint:
@@ -719,10 +836,7 @@ class AgentNode(BaseNodePlugin):
             # 找到 main session
             main_id = ctx.parent_id
             if not (main_id and main_id in sm.sessions):
-                return await self._fail_approval_delivery(
-                    ctx,
-                    summary,
-                    completion_event,
+                return await _fail_if_open(
                     f"main session {main_id or '<empty>'} 不存在",
                 )
             approval_msg = build_workflow_summary_for_approval(
@@ -733,29 +847,20 @@ class AgentNode(BaseNodePlugin):
                 ctx.node_state.attempt_count,
             )
             try:
+                if _timed_out():
+                    return None
                 route_result = await sm.route_message(
                     from_session_id=ctx.node_state.session_id or main_id,
                     to_session_id=main_id, content=approval_msg,
                 )
             except Exception as e:
-                return await self._fail_approval_delivery(
-                    ctx,
-                    summary,
-                    completion_event,
-                    str(e),
-                )
+                return await _fail_if_open(str(e))
+            if _timed_out():
+                return None
             if not isinstance(route_result, dict):
-                return await self._fail_approval_delivery(
-                    ctx,
-                    summary,
-                    completion_event,
-                    "消息路由未返回有效结果",
-                )
+                return await _fail_if_open("消息路由未返回有效结果")
             if route_result.get("success") is not True:
-                return await self._fail_approval_delivery(
-                    ctx,
-                    summary,
-                    completion_event,
+                return await _fail_if_open(
                     str(route_result.get("message") or "消息路由拒绝请求"),
                 )
             logger.info(f"审批请求已发送到 main {main_id}: node={ctx.node_def.id}")
@@ -763,19 +868,30 @@ class AgentNode(BaseNodePlugin):
             try:
                 await asyncio.wait_for(approval_event.wait(), timeout=3600)
             except asyncio.TimeoutError:
+                if _timed_out():
+                    return None
                 logger.warning(f"审批超时: node={ctx.node_def.id}，自动通过")
                 engine._approval_results[approval_key] = {
                     "approved": True,
                     "feedback": "审批超时，自动通过",
                 }
+            if _timed_out():
+                return None
         finally:
             result_ = engine._approval_results.pop(approval_key, {})
             engine._pending_approvals.pop(approval_key, None)
+            if wait_slot is not None:
+                wait_slot["event"] = None
+        if _timed_out():
+            return None
         approved = result_.get("approved", True)
         feedback = result_.get("feedback", "")
 
         if approved:
             logger.info(f"节点通过审批: {ctx.node_def.id}")
+            ctx.node_state.status = "running"
+            if ctx.checkpoint:
+                await ctx.checkpoint()
             completion_event.set()
             self._push_node_status(
                 ctx.workflow_id, ctx.node_def.id, ctx.node_state.session_id,
@@ -786,6 +902,9 @@ class AgentNode(BaseNodePlugin):
             ctx.node_state.rejection_reason = feedback
             if ctx.node_state.rejection_count >= MAX_REJECTION_COUNT:
                 logger.warning(f"节点 {ctx.node_def.id} 已被拒绝 {ctx.node_state.rejection_count} 次，强制通过")
+                ctx.node_state.status = "running"
+                if ctx.checkpoint:
+                    await ctx.checkpoint()
                 completion_event.set()
                 self._push_node_status(
                     ctx.workflow_id, ctx.node_def.id, ctx.node_state.session_id,
@@ -808,14 +927,31 @@ class AgentNode(BaseNodePlugin):
                 sub_sid = ctx.node_state.session_id
                 if sub_sid and sub_sid in sm.sessions:
                     sub_session = sm.sessions[sub_sid]
+                    # The persisted rejection consumes the previous result and
+                    # resolves its external approval wait before feedback starts.
+                    ctx.node_state.status = "running"
+                    if ctx.checkpoint:
+                        await ctx.checkpoint()
+                    if getattr(sub_session, "invocation_active", False):
+                        await sub_session.wait_invocation_complete()
+                    from src.agent.checkpoint_turns import acknowledge_turn_result
+                    await acknowledge_turn_result(sub_session, strict=False,
+                        expected_turn_id=ctx.node_state.checkpoint_turn_id)
+                    # The rejected result has been consumed. A future result
+                    # must bind its own native turn, including after cold resume.
+                    ctx.node_state.checkpoint_turn_id = None
+                    ctx.node_state.summary = ""
+                    if ctx.checkpoint:
+                        await ctx.checkpoint()
+                    if feedback_start is not None:
+                        feedback_start()
+                    from src.agent.checkpoint_native_turns import workflow_recipient
                     await sub_session.enqueue(
                         content=rejection_msg, priority=1,
                         source=f"approval:{main_id}",
                         event_callback=sm._make_event_callback(sub_sid),
+                        checkpoint_recipient=workflow_recipient(ctx),
                     )
-                    ctx.node_state.status = "running"
-                    if ctx.checkpoint:
-                        await ctx.checkpoint()
 
     @staticmethod
     def _push_node_status(workflow_id: str, node_id: str, session_id: str,

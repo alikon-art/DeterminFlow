@@ -13,6 +13,9 @@ Package 是它的 Git 分发、安装、版本锁定和管理层。
 - 官方来源按完整 canonical URL 精确匹配并视为可信。
 - 非官方来源必须由用户显式确认风险；Plugin 代码、依赖和子进程均可能取得与
   DeterminFlow 相同的权限。
+- 社区版不提供插件中间件、插件后台进程、记忆、持久工作区、任务级模型配置和产品助手会话。
+  用到它们的 Plugin 会被拒绝，写法、时机和报错见
+  [Extension 开发指南](extension-development.md#社区版不提供的扩展面)。
 - Git URL 不得携带 userinfo 凭据、query token 或 fragment；私有仓库应使用
   SSH agent、Git credential helper 或宿主机已有的安全凭据机制。
 - 卸载只移除目标启用状态，不删除 Plugin 配置、数据和当前进程仍在使用的 checkout。
@@ -49,8 +52,7 @@ subdirectory = "plugins/example-plugin"
 Core 通过 `config/plugin-sources.json` 中的仓库地址按需读取该索引，并在插件
 页面提供快捷安装入口；索引只负责发现，安装仍会重新预检清单并锁定精确 commit。
 `official_sources` 是内置官方来源。`community_sources` 是内置社区目录，信任等级仍是
-第三方，安装必须确认同机同权限风险；私有 Core 与生产配置保持空数组，社区版才写入
-公开社区仓库地址。`custom_sources` 是用户自行添加的第三方仓库。
+第三方，安装必须确认同机同权限风险。`custom_sources` 是用户自行添加的第三方仓库。
 官方来源可以配置 `mirrors` 镜像地址数组。Core 会并行探测主地址与镜像：主地址可达时
 只允许返回同一 commit 的镜像参与传输，并按 `mirrors` 配置顺序优先使用镜像，避免镜像
 尚未同步时安装旧版本；首选镜像不可用时再回退其他镜像或主地址。Plugin 锁仍记录主地址，
@@ -222,15 +224,6 @@ timeout_seconds = 300
 label = "Example 配置"
 static_dir = "ui"
 entrypoint = "index.html"
-
-[[processes]]
-id = "example-api"
-command = ["${PYTHON}", "-m", "example_plugin.api"]
-working_directory = "."
-environment = { EXAMPLE_CONFIG = "${CONFIG_FILE}" }
-healthcheck_url = "http://127.0.0.1:8090/health"
-start_timeout_seconds = 30
-stop_timeout_seconds = 10
 ```
 
 ### `[extension]`
@@ -333,15 +326,15 @@ Plugin。依赖变更后必须重启。
 不支持远程 `$ref`、`oneOf`、条件 Schema 和自定义 React 组件。Core 是最终校验方。
 配置写入 `data/plugins/config/<plugin-id>.json`，卸载时保留。该文件只保存用户
 显式提交的字段，不展开 Schema 默认值；每次冷启动会生成独立 applied snapshot，
-Backend、脚本和子进程在当前进程存活期间始终读取该快照。
+Backend 和脚本在当前进程存活期间始终读取该快照。
 Core 另存不含配置值的历史敏感字段路径；字段在新版 Schema 中移除、改名或取消
 `password` 标记后，旧值仍不会通过管理状态接口回显。
 
 Backend Extension 可通过 `runtime.get_service("plugin_config")` 读取本次启动时
 已应用的配置。Plugin 自带的 Script Library 脚本会收到符合环境变量命名规则的
-顶层配置；子进程通过 `${CONFIG_FILE}` 读取同一配置文件。运行中保存的新配置不会
+顶层配置；生命周期命令通过 `${CONFIG_FILE}` 读取同一配置文件。运行中保存的新配置不会
 热应用。对顶层大写配置项，优先级为“已显式保存的 Plugin 配置 > 同名进程环境变量
-> Schema 默认值”；这样容器 Secret 注入不会被未保存的 UI 默认值覆盖。
+> Schema 默认值”；这样环境变量不会被未保存的 UI 默认值覆盖。
 
 ### `[lifecycle]`
 
@@ -350,8 +343,18 @@ Backend Extension 可通过 `runtime.get_service("plugin_config")` 读取本次�
 `degraded` 并阻断依赖它的 Plugin。命令使用 argv，不经过 Shell，Host 不提供
 自动 down migration（向下迁移）。
 
-支持 `working_directory`、`timeout_seconds` 以及进程占位符，并额外支持
-`${PLUGIN_REVISION}`。生命周期命令会收到当前 applied Plugin settings 对应的显式
+支持 `working_directory`、`timeout_seconds` 和以下占位符：
+
+| 占位符 | 值 |
+|---|---|
+| `${PYTHON}` | Core 当前 Python executable |
+| `${PLUGIN_DIR}` | 当前锁定 Plugin 根目录 |
+| `${CONFIG_FILE}` | Plugin 配置 JSON |
+| `${DATA_DIR}` | Plugin 持久数据目录 |
+| `${BASE_DIR}` | DeterminFlow Core 根目录 |
+| `${PLUGIN_REVISION}` | 当前应用的精确 revision |
+
+生命周期命令会收到当前 applied Plugin settings 对应的显式
 环境变量，不会继承宿主的任意环境或把 stdout/stderr 写入错误响应。命令必须幂等，
 因为每次主进程冷启动都会执行。
 
@@ -361,26 +364,9 @@ Backend Extension 可通过 `runtime.get_service("plugin_config")` 读取本次�
 内，构建产物必须使用相对资源 URL。Core 在 Plugin 管理详情中通过 iframe 加载，
 不把页面加入顶层导航，也不把 iframe 作为安全隔离。
 
-### `[[processes]]`
-
-Plugin 可声明零个或多个子进程：
-
-- `command` 必须是非空 argv 数组，不经过 Shell。
-- `working_directory` 必须位于 Plugin 根目录内。
-- `environment` 只增加或覆盖子进程环境变量。
-- 未声明 `healthcheck_url` 时，以进程存活作为启动成功。
-- 运行中异常退出会主动降级 owner、撤销 Tool、停止同 owner 进程并逆序阻断依赖者。
-- 关闭时先发送 terminate，超过 `stop_timeout_seconds` 后 kill。
-
-支持以下占位符：
-
-| 占位符 | 值 |
-|---|---|
-| `${PYTHON}` | Core 当前 Python executable |
-| `${PLUGIN_DIR}` | 当前锁定 Plugin 根目录 |
-| `${CONFIG_FILE}` | Plugin 配置 JSON |
-| `${DATA_DIR}` | Plugin 持久数据目录 |
-| `${BASE_DIR}` | DeterminFlow Core 根目录 |
+顶部状态入口的页面动作把同一页面放进设置窗口大小（960×660）的弹窗里，页面铺满弹窗、
+自带标题与栏目，右上角约 60px 留给 Core 的关闭按钮。Core 以 `?theme=dark` 或
+`?theme=light` 传入当前主题；页面在框架里按 Esc 也会关闭弹窗。
 
 ## 安装锁与状态
 
@@ -408,33 +394,10 @@ Script Library 在 Task 创建时冻结 owner、Plugin revision、entrypoint 和
 （目标状态）可由管理 API 修改。两者任一不同即返回 `restart_required=true`。
 更新或卸载不得覆盖、删除当前进程仍在使用的 checkout。
 
-## 管理 API
+## 管理规则
 
-| 方法 | 路径 | 作用 |
-|---|---|---|
-| `GET` | `/api/plugins` | 列出运行状态、目标状态、来源、版本和配置契约 |
-| `GET` | `/api/plugins/catalog` | 按需读取官方仓库的可选目录索引 |
-| `POST` | `/api/plugins/install` | 从 Git URL/ref/subdirectory 安装；可选高级 `resource_prefix` 覆盖 |
-| `PUT` | `/api/plugins/{id}/enabled` | 修改目标启用状态 |
-| `POST` | `/api/plugins/{id}/update` | 获取当前 tracking ref 或请求体指定 ref 的新精确 commit |
-| `POST` | `/api/plugins/{id}/rollback` | 切回历史 revision |
-| `DELETE` | `/api/plugins/{id}` | 标记重启后卸载并停用 |
-| `PUT` | `/api/plugins/{id}/config` | 校验并保存配置 |
-| `DELETE` | `/api/plugins/{id}/config` | 清空显式配置，重启后重新使用环境与默认值 |
-| `GET` | `/api/plugins/{id}/ui/{path}` | 提供已运行 Plugin 的静态页面 |
-
-所有写操作都不得在当前进程中加载、卸载或替换 Plugin。
-
-不可变 Release 可以设置 `DETERMINFLOW_PLUGIN_PACKAGES_READ_ONLY=true`。此模式下
-安装、更新、回退、卸载和 Catalog 获取被关闭，`GET /api/plugins` 会返回
-`package_management_read_only=true`；启用、停用和配置仍写入持久目标状态，并在
-主进程重启后生效。它用于不在运行容器内提供 Git 和可写 checkout 的生产发布，不是
-通用本地部署的默认行为。
-
-写操作默认只接受本机回环连接。经局域网或反向代理管理时，服务端必须配置
-`DETERMINFLOW_PLUGIN_ADMIN_TOKEN`，客户端通过 `Authorization: Bearer <token>`
-提交；建议使用至少 32 bytes 的随机值。状态查询和已启用 Plugin 的静态页面不要求
-该管理令牌。
+安装、更新、回退、启用、停用、卸载和配置在桌面版界面的插件页完成；从源码运行时没有界面，用本机接口完成，见根目录 [README](../README.md#从源码运行时安装插件)。所有写操作都不得在当前进程中加载、卸载或
+替换 Plugin，重启后才生效。写操作默认只接受本机回环连接。
 
 旧版 `AI_COMPANY_*` 环境变量仍作为兼容别名读取；新旧名称同时存在时，
 `DETERMINFLOW_*` 优先。

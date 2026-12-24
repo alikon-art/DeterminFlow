@@ -12,76 +12,64 @@
     "agent-definition-guide": {
       "enabled": true,
       "priority": 50,
-      "auto_inject": true,
-      "workflow_only": false
+      "auto_inject": true
     },
     "automation-guide": {
       "enabled": true,
       "priority": 50,
-      "auto_inject": true,
-      "workflow_only": false
+      "auto_inject": true
     },
     "prompt-template-guide": {
       "enabled": true,
       "priority": 50,
-      "auto_inject": true,
-      "workflow_only": false
+      "auto_inject": true
     },
     "script-library-guide": {
       "enabled": true,
       "priority": 50,
-      "auto_inject": true,
-      "workflow_only": false
+      "auto_inject": true
     },
     "skill-rule-authoring-guide": {
       "enabled": true,
       "priority": 50,
-      "auto_inject": true,
-      "workflow_only": false
+      "auto_inject": true
     },
     "workflow-guide": {
       "enabled": true,
       "priority": 50,
-      "auto_inject": true,
-      "workflow_only": false
+      "auto_inject": true
     }
   },
   "skills": {
     "agent-definition-guide": {
       "group_ids": [
         "default"
-      ],
-      "auto_inject": true
+      ]
     },
     "automation-guide": {
       "group_ids": [
         "default"
-      ],
-      "auto_inject": true
+      ]
     },
     "prompt-template-guide": {
       "group_ids": [
         "default"
-      ],
-      "auto_inject": true
+      ]
     },
     "script-library-guide": {
       "group_ids": [
         "default"
-      ],
-      "auto_inject": true
+      ]
     },
     "skill-rule-authoring-guide": {
       "group_ids": [
         "default"
-      ],
-      "auto_inject": true
+      ]
     },
     "workflow-guide": {
       "group_ids": [
         "default"
-      ],
-      "auto_inject": true
+      ]
     }
   }
 }

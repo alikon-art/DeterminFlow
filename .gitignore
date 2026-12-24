@@ -58,3 +58,7 @@ Thumbs.db
 
 # Local Plugin overrides
 config/extension-overrides/
+
+# Linux CI owns transient output; no business data is cached.
+.cache/
+test-results/

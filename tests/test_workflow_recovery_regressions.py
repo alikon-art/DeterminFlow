@@ -37,6 +37,10 @@ def test_agent_approval_recovery_reissues_without_new_model_session(monkeypatch)
         _error,
         completion_event,
         _session_manager,
+        *,
+        closed=None,
+        wait_slot=None,
+        feedback_start=None,
     ):
         approval_requests.append(summary)
         completion_event.set()
@@ -107,6 +111,10 @@ def test_agent_auto_flow_requests_approval_after_natural_completion(monkeypatch)
         _error,
         completion_event,
         _session_manager,
+        *,
+        closed=None,
+        wait_slot=None,
+        feedback_start=None,
     ):
         approval_requests.append(summary)
         completion_event.set()
@@ -180,6 +188,10 @@ def test_agent_completion_callbacks_create_only_one_approval(monkeypatch):
         _error,
         completion_event,
         _session_manager,
+        *,
+        closed=None,
+        wait_slot=None,
+        feedback_start=None,
     ):
         approval_requests.append(summary)
         completion_event.set()
@@ -214,6 +226,60 @@ def test_agent_completion_callbacks_create_only_one_approval(monkeypatch):
     assert result.status == "completed"
     assert result.outputs == {"draft": "final output"}
     assert approval_requests == ["tool summary"]
+
+
+def test_closed_approval_callback_does_not_route_or_complete(monkeypatch):
+    class Engine:
+        def __init__(self):
+            self.pending = {}
+            self.results = {}
+
+        @property
+        def _pending_approvals(self):
+            return self.pending
+
+        @property
+        def _approval_results(self):
+            return self.results
+
+    engine = Engine()
+    monkeypatch.setattr("src.workflow.engine.get_current_engine", lambda: engine)
+    routed = []
+
+    class Sessions:
+        sessions = {"main-1": object()}
+
+        async def route_message(self, **kwargs):
+            routed.append(kwargs)
+            return {"success": True}
+
+    completion = asyncio.Event()
+    node = WorkflowNode(id="writer", node_type="agent", first_message="write")
+    ctx = NodeContext(
+        definition=WorkflowDef(workflow_id="wf-closed", nodes=[node]),
+        node_def=node,
+        node_state=NodeExecutionState(node_id=node.id, session_id="session-old"),
+        parent_id="main-1",
+        workflow_id="wf-closed",
+        task_id="task-1",
+    )
+
+    async def scenario():
+        return await AgentNode()._handle_approval(
+            ctx,
+            "generated summary",
+            "success",
+            "",
+            completion,
+            Sessions(),
+            closed=lambda: True,
+        )
+
+    assert asyncio.run(scenario()) is None
+    assert completion.is_set() is False
+    assert routed == []
+    assert engine.pending == {}
+    assert ctx.node_state.status == "pending"
 
 
 def test_agent_file_output_requires_a_final_ai_message(tmp_path):

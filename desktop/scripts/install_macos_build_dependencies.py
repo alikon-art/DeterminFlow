@@ -11,7 +11,11 @@ from pathlib import Path
 
 LOGGER = logging.getLogger("desktop.install_macos_build_dependencies")
 MACOS_WHEEL_PLATFORM = "macosx_11_0_arm64"
-BUILD_TOOLS = ("pyinstaller==6.21.0", "pytest==9.1.1")
+# The backend carries the Python part of this package for the cli-agents plugin.
+CLAUDE_AGENT_SDK = "claude-agent-sdk==0.2.179"
+# Parts of these two end up in the backend, so THIRD_PARTY_NOTICES.md names the same versions.
+PACKAGING_TOOLS = ("pyinstaller==6.21.0", "pyinstaller-hooks-contrib==2026.11")
+BUILD_TOOLS = (*PACKAGING_TOOLS, "pytest==9.1.1", CLAUDE_AGENT_SDK)
 
 
 def build_macos_dependency_commands(

@@ -75,6 +75,58 @@ def test_provider_context_window_can_be_updated_and_persisted(tmp_path: Path) ->
     persisted = json.loads(config_path.read_text(encoding="utf-8"))
     assert persisted["providers"]["demo"]["maxContextTokens"] == 64000
     assert manager.get_model_info("demo:demo-model")["maxContextTokens"] == 64000
+    assert manager.get_model_info("demo:demo-model")["supports_image_input"] is False
+
+
+def test_provider_update_is_invisible_until_persistence_succeeds(tmp_path, monkeypatch):
+    config_path = tmp_path / "models_config.json"
+    manager = ModelManager(str(config_path))
+    manager.add_provider("demo", {
+        "base_url": "https://saved.example.test/v1", "api_key": "saved-synthetic-key",
+        "provider_type": "deepseek", "models": [],
+    })
+    original = manager.get_provider("demo")
+    before = config_path.read_bytes()
+
+    def refuse_replace(_source, destination):
+        assert destination == str(config_path)
+        assert manager.get_provider("demo") == original
+        raise PermissionError("read-only model configuration")
+
+    monkeypatch.setattr(os, "replace", refuse_replace)
+    with pytest.raises(PermissionError):
+        manager.update_provider("demo", {"base_url": "https://changed.example.test/v1"})
+
+    assert manager.get_provider("demo") == original
+    assert config_path.read_bytes() == before
+    assert not config_path.with_suffix(".json.tmp").exists()
+
+
+def test_image_input_is_explicit_per_model_and_not_guessed_from_provider(tmp_path: Path) -> None:
+    config_path = tmp_path / "models_config.json"
+    config_path.write_text(
+        json.dumps({
+            "providers": {
+                "openai": {
+                    "name": "OpenAI",
+                    "provider_type": "openai",
+                    "api_key": "",
+                    "models": ["gpt-4o", "o4-mini", "text-only"],
+                    "models_config": {
+                        "gpt-4o": {"supports_image_input": True},
+                        "o4-mini": {"supports_image_input": "true"},
+                    },
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    manager = ModelManager(str(config_path))
+
+    assert manager.get_model_info("openai:gpt-4o")["supports_image_input"] is True
+    assert manager.get_model_capabilities("openai:gpt-4o")["supports_image_input"] is True
+    assert manager.get_model_info("openai:o4-mini")["supports_image_input"] is False
+    assert manager.get_model_info("openai:text-only")["supports_image_input"] is False
 
 
 def test_provider_base_url_is_normalized_on_load(tmp_path: Path) -> None:
@@ -463,6 +515,21 @@ def test_unspecified_main_uses_first_provider_and_first_model(tmp_path: Path) ->
     assert manager.get_default_model() == "first:model-a"
 
 
+def test_default_model_reads_the_persistent_agent_config(tmp_path: Path, monkeypatch) -> None:
+    image_config = tmp_path / "image"
+    private_config = tmp_path / "private"
+    image_config.mkdir()
+    private_config.mkdir()
+    (image_config / "agents_config.json").write_text('{"agents":{"main":{"model":"local:first"}}}')
+    (private_config / "agents_config.json").write_text('{"agents":{"main":{"model":"local:second"}}}')
+    models = image_config / "models_config.json"
+    models.write_text('{"providers":{"local":{"models":["first","second"]}}}')
+    monkeypatch.setenv("DETERMINFLOW_CONFIG_DIR", str(image_config))
+    monkeypatch.setenv("DETERMINFLOW_RESOURCE_CONFIG_DIR", str(private_config))
+
+    assert ModelManager(str(models)).get_default_model() == "local:second"
+
+
 def test_no_provider_has_no_hardcoded_default(tmp_path: Path) -> None:
     config_path = tmp_path / "models_config.json"
     config_path.write_text(json.dumps({"providers": {}}), encoding="utf-8")
@@ -475,6 +542,7 @@ def test_no_provider_has_no_hardcoded_default(tmp_path: Path) -> None:
         "model_name": "",
         "maxContextTokens": DEFAULT_MAX_CONTEXT_TOKENS,
         "provider_name": "",
+        "supports_image_input": False,
     }
 
 
@@ -507,6 +575,9 @@ def test_provider_templates_expose_model_parameter_capabilities(tmp_path: Path) 
         "deepseek",
         "mimo",
         "qwen",
+        "glm",
+        "minimax",
+        "kimi",
         "openai",
         "anthropic",
     }
@@ -518,7 +589,7 @@ def test_provider_templates_expose_model_parameter_capabilities(tmp_path: Path) 
         "https://api.deepseek.com/v1"
     )
     deepseek = manager.get_provider_capabilities("deepseek")
-    assert deepseek["reasoning_efforts"] == ["low", "medium", "high", "max"]
+    assert deepseek["reasoning_efforts"] == ["low", "high", "max"]
     assert set(deepseek["model_params"]) == {
         "thinking_enabled",
         "reasoning_effort",
@@ -530,9 +601,9 @@ def test_provider_templates_expose_model_parameter_capabilities(tmp_path: Path) 
     }
 
     alibaba = manager.get_provider_capabilities("alibaba")
-    assert alibaba["reasoning_efforts"] == []
+    assert alibaba["reasoning_efforts"] == ["low", "medium", "xhigh"]
     assert "thinking_budget" in alibaba["model_params"]
-    assert "reasoning_effort" not in alibaba["model_params"]
+    assert "reasoning_effort" in alibaba["model_params"]
 
     anthropic = manager.get_provider_capabilities("anthropic")
     assert manager.get_provider_schema("anthropic")["api_format"] == "anthropic"

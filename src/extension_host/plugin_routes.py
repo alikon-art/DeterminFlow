@@ -336,6 +336,7 @@ async def plugin_static_page(
 ):
     try:
         path = _management(request).static_file(plugin_id, asset_path)
-        return FileResponse(path)
+        # 插件页面的文件名不保证随内容变化，升级后要让浏览器重新核对。
+        return FileResponse(path, headers={"Cache-Control": "no-cache"})
     except Exception as exc:
         _raise_http_error(exc)

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from .sub_agent_prompts import build_sub_agent_sections
 from .placeholders import build_tools_section, render_prompt_template, should_skip_section
 
-from src.core.utils import estimate_tokens
+from src.core.token_count import count_text
 from src.agent.definition import get_agent_definition
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ class PromptOrchestrator:
     """提示词编排运行时，实现 5 级优先级覆盖链和可观测性接口。"""
 
     def __init__(
-        self,
+        self, 
         prompt_manager: "PromptManager",
         skill_manager: "SkillManager | None" = None,
         rule_manager: "RuleManager | None" = None,
@@ -69,9 +69,10 @@ class PromptOrchestrator:
         workflow_overview: str = "",
         workflow_structure: str = "",
         workflow_definition_json: str = "",
+        exclude_sections: set[str] | frozenset[str] | None = None,
     ) -> str:
         """构建有效的 system prompt（5 级优先级覆盖链 + skills + rules 注入）。
-
+        
         Args:
             override: 完全覆盖模式
             coordinator: 协调者模式
@@ -125,14 +126,19 @@ class PromptOrchestrator:
             dynamic_values["skills_section"] = skills_section
             dynamic_values["rules_section"] = rules_section
             dynamic_values["rules_reminder"] = rules_reminder
-            base_sections_text = self._assemble_default_sections(dynamic_values, is_workflow=is_workflow, prompt_template=prompt_template)
+            base_sections_text = self._assemble_default_sections(
+                dynamic_values,
+                is_workflow=is_workflow,
+                prompt_template=prompt_template,
+                exclude_sections=exclude_sections,
+            )
             logger.debug("使用 sections 组装 prompt")
 
         parts = [base_sections_text]
-
+        
         if append and append.strip():
             parts.append(append.strip())
-
+        
         result = "\n\n".join(parts)
         return result
 
@@ -196,21 +202,33 @@ class PromptOrchestrator:
         workflow_definition_json: str = "",
     ) -> dict[str, str]:
         """构建 dynamic_values 用于 sections 组装（不含 skills/rules，由调用方追加）"""
+        from src.prompts.global_instructions import read_global_instructions_text
+
         return {
             "tools_section": build_tools_section(tools),
             "workflow_overview": workflow_overview,
             "workflow_structure": workflow_structure,
             "workflow_definition_json": workflow_definition_json,
+            "determinflow_md": read_global_instructions_text(),
         }
 
-    def _assemble_default_sections(self, dynamic_values: dict[str, str] | None = None, is_workflow: bool = False, prompt_template: str = "main") -> str:
+    def _assemble_default_sections(
+        self,
+        dynamic_values: dict[str, str] | None = None,
+        is_workflow: bool = False,
+        prompt_template: str = "main",
+        exclude_sections: set[str] | frozenset[str] | None = None,
+    ) -> str:
         """组装默认 sections（实时从 JSON 读取，按 order 排序，过滤 disabled 和 workflow_only 不匹配的 section，替换动态占位符）"""
         dynamic_values = dynamic_values or {}
         config_sections = self._pm.get_sections(prompt_template)
-
+        
         parts = []
         for sec in config_sections:
             if not sec.get("enabled", True):
+                continue
+            name = sec.get("name", "")
+            if exclude_sections and name in exclude_sections:
                 continue
             # workflow_only 过滤：非工作流上下文跳过 workflow_only=true 的 section
             if sec.get("workflow_only", False) and not is_workflow:
@@ -218,16 +236,27 @@ class PromptOrchestrator:
             # chat_only 过滤：工作流上下文跳过 chat_only=true 的 section
             if sec.get("chat_only", False) and is_workflow:
                 continue
-            name = sec.get("name", "")
             content = sec.get("content", "")
             if should_skip_section(name, dynamic_values):
                 continue
             parts.append(render_prompt_template(content, dynamic_values))
         return "\n\n".join(parts)
 
-    def build_sub_agent_prompt(self, custom_append: str = "", agent_type: str = "default", include_skills: bool = True, skills_mode: str = "discovery", include_rules: bool = True, is_workflow_node: bool = False, upstream_summary: str = "", prompt_template: str = "subagent", template_vars: dict[str, str] | None = None) -> str:
+    def build_sub_agent_prompt(
+        self,
+        custom_append: str = "",
+        agent_type: str = "default",
+        include_skills: bool = True,
+        skills_mode: str = "discovery",
+        include_rules: bool = True,
+        is_workflow_node: bool = False,
+        upstream_summary: str = "",
+        prompt_template: str = "subagent",
+        template_vars: dict[str, str] | None = None,
+        exclude_sections: set[str] | frozenset[str] | None = None,
+    ) -> str:
         """构建 Sub Agent 的 system prompt（从 JSON 配置加载）。
-
+        
         Args:
             custom_append: 自定义追加内容
             agent_type: agent 类型（用于 skills/rules 过滤）
@@ -238,12 +267,13 @@ class PromptOrchestrator:
             upstream_summary: 上游节点产出摘要
             prompt_template: 提示词模板名（从 prompts_config.json 加载 sections）
             template_vars: 自定义变量块的值 {key: value}
+            exclude_sections: 需要排除的 section 名称集合
         """
         config_sections = self._pm.get_sections(prompt_template)
 
         skills_section = self._build_skills_section(agent_type, include_skills, skills_mode, is_workflow_node)
         rules_section, _ = self._build_rules_section(agent_type, include_rules, is_workflow_node)
-
+        
         sections = build_sub_agent_sections(
             config_sections=config_sections,
             custom_append=custom_append,
@@ -252,6 +282,7 @@ class PromptOrchestrator:
             is_workflow_node=is_workflow_node,
             upstream_summary=upstream_summary,
             template_vars=template_vars,
+            exclude_sections=exclude_sections,
         )
         parts = [s.content for s in sections]
         return "\n\n".join(parts)
@@ -265,7 +296,7 @@ class PromptOrchestrator:
             result.append({
                 "name": sec.get("name", ""),
                 "content": content,
-                "token_estimate": estimate_tokens(content),
+                "token_estimate": count_text(content),
                 "cache_break": sec.get("cache_break", False),
                 "cache_break_reason": sec.get("cache_break_reason", ""),
                 "enabled": sec.get("enabled", True),
@@ -283,7 +314,7 @@ class PromptOrchestrator:
             preview = content[:80] + "..." if len(content) > 80 else content
             result.append({
                 "name": sec.get("name", ""),
-                "token_estimate": estimate_tokens(content),
+                "token_estimate": count_text(content),
                 "cache_break": sec.get("cache_break", False),
                 "cache_break_reason": sec.get("cache_break_reason", ""),
                 "workflow_only": sec.get("workflow_only", False),
@@ -293,7 +324,7 @@ class PromptOrchestrator:
 
     def get_total_token_estimate(self) -> int:
         return sum(
-            estimate_tokens(s.get("content", ""))
+            count_text(s.get("content", ""))
             for s in self._pm.get_sections()
         )
 
@@ -326,7 +357,7 @@ class PromptOrchestrator:
 
         return {
             "effective_prompt": effective,
-            "token_estimate": estimate_tokens(effective),
+            "token_estimate": count_text(effective),
             "priority_used": priority_used,
             "has_append": bool(append),
             "sections_count": len(self._pm.get_sections()),

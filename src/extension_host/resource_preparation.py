@@ -283,7 +283,9 @@ def rewrite_json_resource(
                 ("visible_skill_group_ids", "skill_group"),
                 ("visible_rule_group_ids", "rule_group"),
             ):
-                if field_name in definition:
+                # Optional visibility: null means unrestricted; [] means none.
+                # Other list-valued resources still use the normal list rewrite.
+                if field_name in definition and definition[field_name] is not None:
                     definition[field_name] = _rewrite_id_list(
                         definition[field_name],
                         resolver=resolver,
@@ -309,12 +311,21 @@ def rewrite_json_resource(
             )
         for section in ("skills", "skill_configs"):
             for config in result[section].values():
-                if isinstance(config, dict) and "group_ids" in config:
+                if not isinstance(config, dict):
+                    continue
+                if "group_ids" in config:
                     config["group_ids"] = _rewrite_id_list(
                         config["group_ids"],
                         resolver=resolver,
                         owner=owner,
                         resource_type="skill_group",
+                    )
+                if "agent_types" in config:
+                    config["agent_types"] = _rewrite_id_list(
+                        config["agent_types"],
+                        resolver=resolver,
+                        owner=owner,
+                        resource_type="agent",
                     )
         result["groups"] = _rewrite_groups(
             result.get("groups", []),

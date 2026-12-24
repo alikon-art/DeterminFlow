@@ -12,7 +12,7 @@ def _write_manifest(root: Path, content: str) -> Path:
     return manifest
 
 
-def test_plugin_manifest_parses_settings_page_and_process(tmp_path: Path):
+def test_plugin_manifest_parses_settings_and_page(tmp_path: Path):
     manifest = _write_manifest(
         tmp_path / "demo",
         """
@@ -37,15 +37,6 @@ schema = "settings.schema.json"
 label = "Demo 配置"
 static_dir = "ui"
 entrypoint = "index.html"
-
-[[processes]]
-id = "api"
-command = ["${PYTHON}", "-m", "demo.api"]
-working_directory = "."
-environment = { DEMO_CONFIG = "${CONFIG_FILE}" }
-healthcheck_url = "http://127.0.0.1:8090/health"
-start_timeout_seconds = 5
-stop_timeout_seconds = 2
 """,
     )
 
@@ -57,9 +48,6 @@ stop_timeout_seconds = 2
     assert parsed.settings_schema == "settings.schema.json"
     assert parsed.page is not None
     assert parsed.page.static_dir == "ui"
-    assert parsed.processes[0].process_id == "api"
-    assert parsed.processes[0].command[0] == "${PYTHON}"
-    assert parsed.processes[0].start_timeout_seconds == 5
     assert parsed.settings_title == ""
     assert parsed.settings_section_id == ""
     assert parsed.settings_order is None
@@ -104,16 +92,6 @@ id = "demo"
 schema = "../settings.json"
 """,
             "settings.schema 必须是",
-        ),
-        (
-            """
-[extension]
-id = "demo"
-[[processes]]
-id = "api"
-command = []
-""",
-            "command 必须是非空字符串数组",
         ),
         (
             """

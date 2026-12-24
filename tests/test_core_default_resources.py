@@ -1,3 +1,4 @@
+import errno
 import json
 from pathlib import Path
 import os
@@ -35,18 +36,20 @@ def test_provision_core_skills_copies_bundled_skill(tmp_path: Path) -> None:
     assert target.read_bytes() == source.read_bytes()
 
 
-def test_provision_flushes_through_a_writable_descriptor(tmp_path, monkeypatch):
+def test_provision_core_skills_flushes_through_writable_descriptors(tmp_path: Path, monkeypatch) -> None:
+    import fcntl
+
     original_fsync = os.fsync
     flushed = []
 
-    def require_writable_descriptor(fd):
-        # Windows FlushFileBuffers requires write access. A zero-byte write
-        # checks that property on every platform without changing the file.
-        os.write(fd, b"")
-        original_fsync(fd)
-        flushed.append(fd)
+    def windows_fsync(descriptor):
+        # Windows FlushFileBuffers needs write access; _commit reports EBADF without it.
+        if fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        flushed.append(descriptor)
+        original_fsync(descriptor)
 
-    monkeypatch.setattr(default_resources.os, "fsync", require_writable_descriptor)
+    monkeypatch.setattr(os, "fsync", windows_fsync)
     created = provision_core_skills(tmp_path / "skills")
     assert created
     assert len(flushed) == len(created)

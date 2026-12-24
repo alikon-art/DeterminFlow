@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import json
 import logging
+import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,15 +14,22 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
-if __package__ in {None, ""}:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from src.workflow.executor_process import force_kill_pid, process_is_alive
-
-
 LOGGER = logging.getLogger("desktop.smoke_backend")
+
+# The format of src/web_server.py: "2026-12-23 14:03:24,926 [src.agent.session] WARNING: message".
+LOG_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}(?= )")
+LOG_PROBLEM = re.compile(rf"(?:{LOG_TIMESTAMP.pattern} )?(?:\[[^\]]*\] )?(?:WARNING|ERROR|CRITICAL):")
+MAX_PROBLEM_LINES = 60
+MAX_PROBLEM_LENGTH = 300
+LONG_GAP_SECONDS = 0.9
+MAX_LONG_GAPS = 20
+# A Windows backend writes Chinese as \uXXXX. Surrogates stay escaped: alone they cannot be printed.
+UNICODE_ESCAPE = re.compile(r"\\u(?![dD][89a-fA-F])([0-9a-fA-F]{4})")
 
 
 def _free_port() -> int:
@@ -114,56 +122,26 @@ def _check_installed_public_model(base_url: str) -> None:
         _assert_public_model_status(_request_json(f"{base_url}/api/public-api/status", timeout=30))
 
 
-def _assert_process_pool(status: dict, controller_pid: int) -> list[int]:
-    pool = status.get("workflow_executor")
-    if not isinstance(pool, dict):
+def _assert_single_process(status: dict) -> None:
+    executor = status.get("workflow_executor")
+    if not isinstance(executor, dict):
         raise RuntimeError("status did not include workflow_executor")
-    expected = {
-        "mode": "process",
-        "configured_count": 4,
-        "member_count": 4,
-        "ready_count": 4,
-        "reachable_count": 4,
-    }
-    mismatches = {
-        key: {"expected": value, "actual": pool.get(key)}
-        for key, value in expected.items()
-        if pool.get(key) != value
-    }
-    if pool.get("available") is not True or pool.get("degraded") is not False:
-        mismatches["availability"] = {
-            "available": pool.get("available"),
-            "degraded": pool.get("degraded"),
-            "reason": pool.get("reason"),
-        }
-    members = pool.get("members")
-    if not isinstance(members, list):
-        members = []
-    pids = [member.get("pid") for member in members if isinstance(member, dict)]
-    if (
-        len(pids) != 4
-        or any(not isinstance(pid, int) or pid <= 0 for pid in pids)
-        or len(set(pids)) != 4
-        or controller_pid in pids
-    ):
-        mismatches["member_pids"] = pids
-    if mismatches:
+    if executor.get("mode") != "inline" or executor.get("members") != []:
         raise RuntimeError(
-            "frozen backend process/4 status mismatch: "
-            + json.dumps(mismatches, ensure_ascii=False, sort_keys=True)
+            "frozen backend is not running the single-process executor: "
+            + json.dumps(executor, ensure_ascii=False, sort_keys=True)
         )
-    return [int(pid) for pid in pids]
 
 
-def _exercise_workflow_distribution(base_url: str, user_root: Path) -> None:
-    workflow_id = "desktop-process-pool-smoke"
+def _exercise_workflow_tasks(base_url: str, user_root: Path) -> None:
+    workflow_id = "desktop-workflow-smoke"
     script_name = "smoke"
     _request_json(
         f"{base_url}/api/workflows",
         method="POST",
         payload={
             "workflow_id": workflow_id,
-            "name": "Desktop process pool smoke",
+            "name": "Desktop workflow smoke",
             "nodes": [{
                 "id": script_name,
                 "label": script_name,
@@ -245,13 +223,14 @@ def _exercise_workflow_distribution(base_url: str, user_root: Path) -> None:
         }
     if failed:
         raise RuntimeError(f"workflow tasks failed: {failed}")
-    assignments = Counter(task.get("executor_id") for task in completed.values())
-    expected = {f"workflow-executor-{index}": 5 for index in range(4)}
-    if dict(assignments) != expected:
-        raise RuntimeError(
-            f"process/4 assignment mismatch: expected={expected}, "
-            f"actual={dict(assignments)}"
-        )
+    # Only a process pool assigns Tasks to an executor.
+    assigned = {
+        task_id: task.get("executor_id")
+        for task_id, task in completed.items()
+        if task.get("executor_id") is not None
+    }
+    if assigned:
+        raise RuntimeError(f"workflow tasks left the single process: {assigned}")
     usage = _request_json(
         f"{base_url}/api/workflows/{workflow_id}/tasks/{task_ids[0]}/token-usage",
     )
@@ -259,86 +238,153 @@ def _exercise_workflow_distribution(base_url: str, user_root: Path) -> None:
         raise RuntimeError(f"unexpected script-only token usage: {usage}")
 
 
-def _wait_for_processes_exit(pids: list[int], timeout: float) -> list[int]:
+def _exercise_database(executable: Path, user_root: Path) -> str:
+    """Create and reopen a database with the packaged SQLite, and find the one the backend made."""
+    if not (user_root / "data" / "df.sqlite").is_file():
+        raise RuntimeError("冻结后端启动后没有创建数据库 data/df.sqlite")
+    code = (
+        "import sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "from src.database import DatabaseSettings, connect_database\n"
+        "settings = DatabaseSettings(Path(sys.argv[1]))\n"
+        "with connect_database(settings) as connection:\n"
+        "    connection.execute('CREATE TABLE smoke (value TEXT)')\n"
+        "    connection.execute(\"INSERT INTO smoke VALUES ('ok')\")\n"
+        "with connect_database(settings, read_only=True) as connection:\n"
+        "    assert connection.execute('SELECT value FROM smoke').fetchone()[0] == 'ok'\n"
+        "print(sqlite3.sqlite_version)\n"
+    )
+    script = user_root / "database_smoke.py"
+    script.write_text(code, encoding="utf-8")
+    result = subprocess.run(
+        [str(executable), str(script), str(user_root / "smoke.sqlite")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+        env={**os.environ, "PYTHONUTF8": "1"},
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"冻结后端不能创建并打开数据库: {result.stderr[-2000:]}")
+    return result.stdout.strip()
+
+
+def _wait_until_ready(process: subprocess.Popen, base_url: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        live = [pid for pid in pids if process_is_alive(pid)]
-        if not live:
-            return []
-        time.sleep(0.1)
-    return [pid for pid in pids if process_is_alive(pid)]
+    last_status_error: Exception | None = None
+    while time.monotonic() < deadline and process.poll() is None:
+        try:
+            _assert_single_process(_request_json(f"{base_url}/api/system/status", timeout=2))
+            return
+        except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+            last_status_error = exc
+            time.sleep(0.25)
+    raise RuntimeError(f"冻结后端未就绪，退出码={process.poll()}，最后状态错误={last_status_error}")
+
+
+@contextmanager
+def running_backend(
+    executable: Path,
+    user_root: Path,
+    *,
+    timeout: float,
+    environment: dict[str, str] | None = None,
+) -> Iterator[str]:
+    """Run the packaged backend on a free port and yield its URL; failures carry its log."""
+    port = _free_port()
+    log_path = user_root / "backend.log"
+    with log_path.open("wb") as log_file:
+        process = subprocess.Popen(
+            [str(executable), "--port", str(port), "--user-data-dir", str(user_root)],
+            cwd=user_root,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            _wait_until_ready(process, base_url, timeout)
+            yield base_url
+        except Exception as exc:
+            details = log_path.read_text(encoding="utf-8", errors="replace")[-10000:]
+            raise RuntimeError(f"冻结后端检查失败: {exc}\n{details}") from exc
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+def _log_timestamp(line: str) -> datetime | None:
+    match = LOG_TIMESTAMP.match(line)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match.group(), "%Y-%m-%d %H:%M:%S,%f")
+    except ValueError:
+        return None
+
+
+def _unescape(line: str) -> str:
+    return UNICODE_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), line)
+
+
+def _describe_gap(before: datetime, after: datetime) -> str:
+    return (
+        f"{(after - before).total_seconds():.3f} 秒："
+        f"{before.isoformat(' ', 'milliseconds')} 到 {after.isoformat(' ', 'milliseconds')}"
+    )
+
+
+def summarize_backend_log(text: str) -> list[str]:
+    """Describe the warnings and the silences of a backend log, one entry per output line."""
+    lines = text.splitlines()
+    problems = [line for line in lines if LOG_PROBLEM.match(line)]
+    summary = [f"后端日志共 {len(lines)} 行，WARNING 及以上 {len(problems)} 条"]
+    summary += [f"  {_unescape(line)[:MAX_PROBLEM_LENGTH]}" for line in problems[:MAX_PROBLEM_LINES]]
+    if len(problems) > MAX_PROBLEM_LINES:
+        summary.append(f"  另有 {len(problems) - MAX_PROBLEM_LINES} 条未列出")
+
+    times = [stamp for stamp in map(_log_timestamp, lines) if stamp is not None]
+    if len(times) < 2:
+        summary.append("后端日志里带时间戳的行不足两条，没有间隔可算")
+        return summary
+    gaps = list(zip(times, times[1:]))
+    longest = max(gaps, key=lambda gap: gap[1] - gap[0])
+    summary.append(f"后端日志相邻两行的最大间隔 {_describe_gap(*longest)}")
+    long_gaps = [gap for gap in gaps if (gap[1] - gap[0]).total_seconds() > LONG_GAP_SECONDS]
+    if not long_gaps:
+        summary.append(f"没有超过 {LONG_GAP_SECONDS} 秒的间隔")
+        return summary
+    summary.append(f"超过 {LONG_GAP_SECONDS} 秒的间隔 {len(long_gaps)} 处")
+    summary += [f"  {_describe_gap(*gap)}" for gap in long_gaps[:MAX_LONG_GAPS]]
+    if len(long_gaps) > MAX_LONG_GAPS:
+        summary.append(f"  另有 {len(long_gaps) - MAX_LONG_GAPS} 处未列出")
+    return summary
+
+
+def _report_backend_log(log_path: Path) -> None:
+    """Only informs: an unreadable log must not fail a check that passed."""
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        LOGGER.info("读不到后端日志，没有摘要: %s", exc)
+        return
+    for line in summarize_backend_log(text):
+        LOGGER.info("%s", line)
 
 
 def smoke_backend(executable: Path, timeout: float = 60.0) -> None:
-    port = _free_port()
-    member_pids: list[int] = []
     with tempfile.TemporaryDirectory(prefix="determinflow-desktop-smoke-") as root:
         user_root = Path(root)
         _seed_smoke_model(user_root)
-        log_path = Path(root) / "backend.log"
-        with log_path.open("wb") as log_file:
-            process = subprocess.Popen(
-                [
-                    str(executable),
-                    "--port",
-                    str(port),
-                    "--user-data-dir",
-                    root,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-            try:
-                deadline = time.monotonic() + timeout
-                url = f"http://127.0.0.1:{port}/api/system/status"
-                base_url = f"http://127.0.0.1:{port}"
-                last_status_error: Exception | None = None
-                while time.monotonic() < deadline:
-                    if process.poll() is not None:
-                        break
-                    try:
-                        status = _request_json(url, timeout=2)
-                        member_pids = _assert_process_pool(status, process.pid)
-                        break
-                    except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
-                        last_status_error = exc
-                        time.sleep(0.25)
-                if member_pids:
-                    try:
-                        _check_installed_public_model(base_url)
-                        _exercise_workflow_distribution(base_url, user_root)
-                    except Exception as exc:
-                        log_file.flush()
-                        details = log_path.read_text(
-                            encoding="utf-8", errors="replace",
-                        )[-10000:]
-                        raise RuntimeError(
-                            f"冻结后端 Workflow smoke 失败: {exc}\n{details}"
-                        ) from exc
-                    LOGGER.info("冻结后端 process/4 与 20 Task 分配验证通过")
-                    return
-                log_file.flush()
-                details = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
-                raise RuntimeError(
-                    f"冻结后端未就绪，退出码={process.poll()}，"
-                    f"最后状态错误={last_status_error}\n{details}"
-                )
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
-                leftovers = _wait_for_processes_exit(member_pids, 30.0)
-                if leftovers:
-                    for pid in leftovers:
-                        force_kill_pid(pid)
-                    raise RuntimeError(
-                        f"frozen backend left Executor processes: {leftovers}"
-                    )
+        with running_backend(executable, user_root, timeout=timeout) as base_url:
+            _check_installed_public_model(base_url)
+            _exercise_workflow_tasks(base_url, user_root)
+            sqlite_version = _exercise_database(executable, user_root)
+        LOGGER.info("冻结后端单进程执行 20 个 Task 验证通过，SQLite %s 可以创建并打开数据库", sqlite_version)
+        _report_backend_log(user_root / "backend.log")
 
 
 def main() -> int:

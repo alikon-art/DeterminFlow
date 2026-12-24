@@ -24,12 +24,7 @@ from src.workflow.nodes.agent import AgentNode
 from src.workflow.nodes.base import NodeContext
 from src.workflow.nodes.script import ScriptNode
 from src.workflow.runtime_guards import RUNTIME_GUARD_KEY, RUNTIME_GUARD_SCHEMA
-from src.workflow.task_overrides import (
-    MODEL_PARAMS_OVERRIDE_KEY,
-    TaskOverrideValidationError,
-    apply_node_model_overrides,
-    apply_node_model_params_overrides,
-)
+from src.workflow.task_overrides import MODEL_PARAMS_OVERRIDE_KEY
 from src.workflow.script_library import (
     ScriptLibraryCatalog,
     ScriptLibraryConflictError,
@@ -85,15 +80,17 @@ def _write_workflow(workflows_dir, definition: WorkflowDef) -> None:
     )
 
 
-def test_task_node_model_override_is_snapshot_only_and_guarded(
+@pytest.mark.parametrize("leftover", [True, False])
+def test_older_task_model_params_override_is_ignored(
+    leftover,
     tmp_path,
     monkeypatch,
 ):
     workflows_dir = tmp_path / "workflows"
-    workflow_id = "wf-runtime-task-model-override"
+    workflow_id = "wf-runtime-older-task"
     agent_definition = AgentDefinition(
         agent_type="test.writer",
-        description="per-task model override test",
+        description="older task snapshot test",
         prompt_template="test-writer",
         tools=[],
         model="openai:default-model",
@@ -116,6 +113,8 @@ def test_task_node_model_override_is_snapshot_only_and_guarded(
         node_type="agent",
         agent_type=agent_definition.agent_type,
         first_message="write",
+        model_override="openai:candidate-model",
+        node_params={MODEL_PARAMS_OVERRIDE_KEY: {"temperature": 0.1}},
     )
     definition = WorkflowDef(workflow_id=workflow_id, nodes=[node])
     _write_workflow(workflows_dir, definition)
@@ -123,150 +122,60 @@ def test_task_node_model_override_is_snapshot_only_and_guarded(
     session_manager.set_builders(PromptBuilder(_MutablePromptManager()), object())
     manager = WorkflowManager(session_manager)
 
-    created = manager.create_task(
-        workflow_id,
-        node_model_overrides={"writer": "openai:candidate-model"},
-        node_model_params_overrides={
-            "writer": {
-                "temperature": 0.4,
-                "provider_owned": {"opaque": True},
-            }
-        },
-    )
+    created = manager.create_task(workflow_id)
 
-    assert created is not None
-    live = manager.get_workflow(workflow_id)["definition"]
-    assert "model_override" not in live["nodes"][0]
-    assert MODEL_PARAMS_OVERRIDE_KEY not in live["nodes"][0].get("node_params", {})
+    # A new snapshot never carries the leftover key, so its identity is always checked.
     task = manager._load_task(workflow_id, created["task_id"])
-    frozen_node = WorkflowDef.from_dict(task.snapshot_definition).get_node("writer")
-    assert frozen_node.model_override == "openai:candidate-model"
-    assert frozen_node.node_params[MODEL_PARAMS_OVERRIDE_KEY] == {
-        "temperature": 0.4,
-        "provider_owned": {"opaque": True},
-    }
+    frozen_params = task.snapshot_definition["nodes"][0]["node_params"]
+    assert MODEL_PARAMS_OVERRIDE_KEY not in frozen_params
     assert "private-test-value" not in json.dumps(task.snapshot_definition)
-    guard = frozen_node.node_params[RUNTIME_GUARD_KEY]
+    guard = frozen_params[RUNTIME_GUARD_KEY]
     assert guard["model_override"] == "openai:candidate-model"
-    assert len(guard["model_params_override_sha256"]) == 64
     assert len(guard["effective_agent_definition_sha256"]) == 64
+    assert "model_params_override_sha256" not in guard
 
-    rejected = manager.create_task(
-        workflow_id,
-        node_model_overrides={"writer": "openai:missing-model"},
-    )
-    assert rejected == {
-        "success": False,
-        "error": "workflow_model_not_found",
-        "message": "Provider openai 未配置模型 missing-model",
-    }
-    tasks_dir = workflows_dir / workflow_id / "tasks"
-    assert len(list(tasks_dir.glob("*.json"))) == 1
+    # An older Task froze an identity that covers its overlay.
+    guard["effective_agent_definition_sha256"] = "0" * 64
+    guard["model_params_override_sha256"] = "1" * 64
+    if leftover:
+        frozen_params[MODEL_PARAMS_OVERRIDE_KEY] = {"temperature": 0.4}
+    manager._save_task(task)
+    task = manager._load_task(workflow_id, task.task_id)
 
+    created_sessions = []
 
-class _ConfiguredModelManager:
-    def get_provider(self, provider_id):
-        if provider_id != "provider-a":
-            return None
-        return {
-            "models": ["model-a"],
-            "provider_type": "openai_compatible",
-        }
+    async def create_sub_session(**kwargs):
+        created_sessions.append(kwargs)
+        return {"success": False, "message": "stopped by test"}
 
-    def get_model_provider_type(self, provider_id, model_name):
-        return "openai_compatible"
+    monkeypatch.setattr(session_manager, "create_sub_session", create_sub_session)
+    snapshot = WorkflowDef.from_dict(task.snapshot_definition)
+    result = asyncio.run(AgentNode().execute(NodeContext(
+        definition=snapshot,
+        node_def=snapshot.get_node("writer"),
+        node_state=NodeExecutionState(node_id="writer"),
+        shared_ws=tmp_path,
+        workflow_id=workflow_id,
+        task_id=task.task_id,
+        session_manager=session_manager,
+    )))
 
+    assert result.status == "failed"
+    if leftover:
+        assert "stopped by test" in result.error
+        [kwargs] = created_sessions
+        assert kwargs["model_override"] == "openai:candidate-model"
+        assert "temperature" not in json.dumps(kwargs, default=str)
+    else:
+        assert "运行身份已漂移" in result.error
+        assert created_sessions == []
 
-@pytest.mark.parametrize(
-    ("overrides", "error_code"),
-    [
-        ({"missing": "provider-a:model-a"},
-         "workflow_node_model_override_unknown_node"),
-        ({"persist": "provider-a:model-a"},
-         "workflow_node_model_override_not_agent"),
-        ({"writer": "invalid"},
-         "workflow_model_reference_invalid"),
-        ({"writer": "missing:model-a"},
-         "workflow_model_provider_not_found"),
-        ({"writer": "provider-a:model-x"},
-         "workflow_model_not_found"),
-    ],
-)
-def test_task_node_model_override_rejects_invalid_targets_and_models(
-    overrides,
-    error_code,
-) -> None:
-    definition = {
-        "nodes": [
-            {"id": "writer", "node_type": "agent"},
-            {"id": "persist", "node_type": "script"},
-        ]
-    }
-
-    with pytest.raises(TaskOverrideValidationError) as captured:
-        apply_node_model_overrides(
-            definition,
-            overrides,
-            model_manager=_ConfiguredModelManager(),
-        )
-
-    assert captured.value.code == error_code
-
-
-def test_task_node_model_override_accepts_configured_provider_model() -> None:
-    definition = {"nodes": [{"id": "writer", "node_type": "agent"}]}
-
-    apply_node_model_overrides(
-        definition,
-        {"writer": "provider-a:model-a"},
-        model_manager=_ConfiguredModelManager(),
-    )
-
-    assert definition["nodes"][0]["model_override"] == "provider-a:model-a"
-
-
-@pytest.mark.parametrize(
-    ("overrides", "error_code"),
-    [
-        ({"missing": {"temperature": 0.2}},
-         "workflow_node_model_params_override_unknown_node"),
-        ({"persist": {"temperature": 0.2}},
-         "workflow_node_model_params_override_not_agent"),
-        ({"writer": "opaque"},
-         "workflow_node_model_params_overrides_invalid"),
-    ],
-)
-def test_task_node_model_params_override_validates_only_generic_shape(
-    overrides,
-    error_code,
-) -> None:
-    definition = {
-        "nodes": [
-            {"id": "writer", "node_type": "agent"},
-            {"id": "persist", "node_type": "script"},
-        ]
-    }
-
-    with pytest.raises(TaskOverrideValidationError) as captured:
-        apply_node_model_params_overrides(definition, overrides)
-
-    assert captured.value.code == error_code
-
-
-def test_task_node_model_params_override_keeps_opaque_provider_fields() -> None:
-    definition = {"nodes": [{"id": "writer", "node_type": "agent"}]}
-    params = {
-        "temperature": 0.25,
-        "future_provider_option": {"mode": "custom"},
-    }
-
-    apply_node_model_params_overrides(definition, {"writer": params})
-
-    assert definition["nodes"][0]["node_params"][MODEL_PARAMS_OVERRIDE_KEY] == params
-    assert (
-        definition["nodes"][0]["node_params"][MODEL_PARAMS_OVERRIDE_KEY]
-        is not params
-    )
+    # Accepting new inputs before the start freezes a current identity again.
+    assert manager.update_task_variables(workflow_id, task.task_id, {})
+    refreshed = manager._load_task(workflow_id, task.task_id).snapshot_definition["nodes"][0]["node_params"]
+    assert set(refreshed) == {RUNTIME_GUARD_KEY}
+    assert "model_params_override_sha256" not in refreshed[RUNTIME_GUARD_KEY]
+    assert refreshed[RUNTIME_GUARD_KEY]["effective_agent_definition_sha256"] != "0" * 64
 
 
 def test_task_freezes_actual_inline_script_and_script_node_rejects_drift(

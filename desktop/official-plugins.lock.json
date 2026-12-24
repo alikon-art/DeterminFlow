@@ -1,20 +1,25 @@
 {
-  "desktop_version": "1.1.1",
+  "desktop_version": "2.0.0",
   "plugins": [
     {
       "id": "bishu-novel",
       "subdirectory": "plugins/bishu-novel",
-      "version": "0.2.2"
+      "version": "0.2.3"
+    },
+    {
+      "id": "cli-agents",
+      "subdirectory": "plugins/cli-agents",
+      "version": "0.1.0"
     },
     {
       "id": "public-api",
       "subdirectory": "plugins/public-api",
-      "version": "0.1.37"
+      "version": "0.1.38"
     }
   ],
   "schema_version": 1,
   "source": {
-    "commit": "e69aa37b752d22af711b9b7e5c371c9db018766b",
+    "commit": "26be3dfcc19882f5cf58d0a80b5baf0bad95aa35",
     "id": "determinflow-official",
     "ref": "main",
     "url": "https://github.com/alikon-art/DeterminFlow-Plugins.git"

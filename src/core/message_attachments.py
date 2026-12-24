@@ -6,8 +6,11 @@ loads a resource, grants a tool, or injects resource contents.
 
 from __future__ import annotations
 
+import re
+
 RESOURCE_TYPES = frozenset({"prompt", "agent", "skill", "rule", "workflow", "session"})
 MAX_ATTACHMENTS = 64
+_REFERENCE_END = r"(?=$|[\s@,，。；;!?！？)\]}}>])"
 
 
 def _text(value: object, label: str, maximum: int) -> str:
@@ -18,7 +21,22 @@ def _text(value: object, label: str, maximum: int) -> str:
     return value
 
 
-def validate_attachment(raw: object, content: str | None) -> dict[str, str]:
+def _file_reference_in_content(path: str, workspace_path: str | None, content: str) -> bool:
+    root = (workspace_path or "").rstrip("/\\")
+    inside = bool(root and path.startswith((root + "/", root + "\\")))
+    shown = path[len(root) + 1:] if inside else path
+    # Keep the raw absolute-path form used by older clients, with a token boundary.
+    if re.search(rf"(?<![\w./\\]){re.escape(path)}{_REFERENCE_END}", content):
+        return True
+    if re.search(r'[\s"]', shown):
+        escaped = shown.replace("\\", "\\\\").replace('"', '\\"')
+        return f'@"{escaped}"' in content
+    return re.search(rf"@{re.escape(shown)}{_REFERENCE_END}", content) is not None
+
+
+def validate_attachment(
+    raw: object, content: str | None, *, workspace_path: str | None = None,
+) -> dict[str, str]:
     if not isinstance(raw, dict):
         raise ValueError("附件信息格式无效")
     name = _text(raw.get("name"), "附件名称", 255)
@@ -44,29 +62,35 @@ def validate_attachment(raw: object, content: str | None) -> dict[str, str]:
         len(path) >= 3 and path[0].isalpha()
         and path[1] == ":" and path[2] in ("/", "\\")
     )
-    if not absolute or (content is not None and path not in content):
-        raise ValueError("附件绝对路径必须存在于消息正文中")
+    if not absolute:
+        raise ValueError("附件路径必须是绝对路径")
+    if content is not None and not _file_reference_in_content(path, workspace_path, content):
+        raise ValueError("附件引用必须存在于消息正文中")
     return {"name": name, "absolute_path": path}
 
 
-def validate_message_attachments(raw: object, content: str) -> list[dict[str, str]]:
+def validate_message_attachments(
+    raw: object, content: str, *, workspace_path: str | None = None,
+) -> list[dict[str, str]]:
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise ValueError("attachments 必须是数组")
     if len(raw) > MAX_ATTACHMENTS:
         raise ValueError(f"单条消息最多包含 {MAX_ATTACHMENTS} 个附件")
-    return [validate_attachment(item, content) for item in raw]
+    return [validate_attachment(item, content, workspace_path=workspace_path) for item in raw]
 
 
-def retain_message_attachments(raw: object, content: str | None = None) -> list[dict[str, str]]:
+def retain_message_attachments(
+    raw: object, content: str | None = None, *, workspace_path: str | None = None,
+) -> list[dict[str, str]]:
     """Retain valid metadata still present after editing or restoring a turn."""
     if not isinstance(raw, list):
         return []
     retained = []
     for item in raw[:MAX_ATTACHMENTS]:
         try:
-            retained.append(validate_attachment(item, content))
+            retained.append(validate_attachment(item, content, workspace_path=workspace_path))
         except ValueError:
             continue
     return retained

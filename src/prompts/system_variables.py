@@ -12,6 +12,7 @@ import re
 _SYSTEM_VARIABLES: dict[str, str] = {
     # PromptBuilder 层面处理的变量
     "session_meta": "会话元信息（会话ID、类型、创建时间等）",
+    "determinflow_md": "全局指令（determinflow.md 的内容）",
     "workflow_overview": "工作流概览（节点列表、执行顺序）",
     "workflow_structure": "工作流结构（DAG 拓扑、全局变量）",
     "workflow_definition_json": "工作流定义 JSON（原始 definition.json）",
@@ -19,7 +20,7 @@ _SYSTEM_VARIABLES: dict[str, str] = {
     "skills_section": "技能列表说明",
     "rules_section": "规则列表说明",
     "rules_reminder": "规则提醒（重复注入用于长上下文）",
-
+    
     # sub_agent_prompts 层面处理的变量
     "extra_tools": "额外工具列表",
     "custom_append": "自定义追加内容（system_prompt_template）",
@@ -29,10 +30,10 @@ _SYSTEM_VARIABLES: dict[str, str] = {
 
 def is_system_variable(key: str) -> bool:
     """判断一个变量名是否为系统内置变量。
-
+    
     Args:
         key: 变量名（不包含花括号），如 "session_meta"
-
+    
     Returns:
         True 如果是系统变量，False 否则
     """
@@ -41,10 +42,10 @@ def is_system_variable(key: str) -> bool:
 
 def get_system_variable_description(key: str) -> str:
     """获取系统变量的描述。
-
+    
     Args:
         key: 变量名（不包含花括号）
-
+    
     Returns:
         变量描述，如果不是系统变量返回空字符串
     """
@@ -53,7 +54,7 @@ def get_system_variable_description(key: str) -> str:
 
 def get_all_system_variables() -> dict[str, str]:
     """获取所有系统变量及其描述。
-
+    
     Returns:
         {变量名: 描述} 字典
     """
@@ -62,9 +63,9 @@ def get_all_system_variables() -> dict[str, str]:
 
 def register_system_variable(key: str, description: str) -> None:
     """注册一个新的系统变量。
-
+    
     用于扩展时动态注册新的系统变量。
-
+    
     Args:
         key: 变量名（不包含花括号）
         description: 变量描述
@@ -78,10 +79,10 @@ _PLACEHOLDER_RE = re.compile(r"\{\{([\w-]+)\}\}")
 
 def scan_placeholders(content: str) -> list[str]:
     """扫描内容中的所有 {{key}} 占位符。
-
+    
     Args:
         content: 包含占位符的文本
-
+    
     Returns:
         所有发现的变量名列表（不包含花括号）
     """
@@ -90,10 +91,10 @@ def scan_placeholders(content: str) -> list[str]:
 
 def classify_placeholders(content: str) -> dict[str, list[str]]:
     """分类内容中的占位符为系统变量和自定义变量。
-
+    
     Args:
         content: 包含占位符的文本
-
+    
     Returns:
         {
             "system": ["session_meta", ...],

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
+import tomllib
 from pathlib import Path
 
 import pytest
+
 from desktop.scripts import official_plugin_lock as plugin_lock_module
 from desktop.scripts import stage_defaults as defaults_module
+from desktop.scripts.smoke_cli_sessions import OFFICIAL_PLUGINS
+from desktop.scripts.stage_official_plugins import stage_official_plugins
 from src.extension_host.source_config import PluginSourceConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -18,9 +21,9 @@ def _write_official_plugin_lock_fixture(
     *,
     desktop_version: str = "1.0.10",
 ) -> dict:
-    tauri = repo_root / "desktop" / "src-tauri" / "tauri.conf.json"
-    tauri.parent.mkdir(parents=True, exist_ok=True)
-    tauri.write_text(json.dumps({"version": "1.0.10"}), encoding="utf-8")
+    repo_root.joinpath("pyproject.toml").write_text(
+        '[project]\nversion = "1.0.10"\n', encoding="utf-8"
+    )
     lock = {
         "schema_version": 1,
         "desktop_version": desktop_version,
@@ -57,6 +60,13 @@ def test_full_plugin_lock_is_bound_to_desktop_version(tmp_path: Path) -> None:
     _write_official_plugin_lock_fixture(tmp_path, desktop_version="1.0.9")
     with pytest.raises(RuntimeError, match="桌面版本与"):
         plugin_lock_module.load_official_plugin_lock(tmp_path)
+
+
+def test_desktop_version_comes_from_the_package_metadata() -> None:
+    with (REPO_ROOT / "pyproject.toml").open("rb") as package:
+        version = tomllib.load(package)["project"]["version"]
+
+    assert plugin_lock_module._desktop_version(REPO_ROOT) == version
 
 
 def test_full_plugin_catalog_must_match_the_exact_build_lock(
@@ -184,3 +194,70 @@ def test_full_plugin_lock_refresh_captures_latest_public_catalog(
             "subdirectory": "plugins/public-api",
         }
     ]
+
+
+def _git(repository: Path, *arguments: str) -> str:
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    return subprocess.run(
+        ["git", "-C", str(repository), *identity, *arguments], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _write_local_plugin_repository(repository: Path) -> str:
+    plugin = repository / "plugins" / "public-api"
+    plugin.mkdir(parents=True)
+    (repository / "plugin-repository.toml").write_text(
+        'schema_version = "1"\nname = "Test"\n\n[[plugins]]\nid = "public-api"\n'
+        'subdirectory = "plugins/public-api"\n',
+        encoding="utf-8",
+    )
+    (plugin / "extension.toml").write_text(
+        '[extension]\nid = "public-api"\nname = "Test"\nversion = "0.1.33"\napi_version = "1"\n',
+        encoding="utf-8",
+    )
+    _git(repository, "init", "--quiet", "--initial-branch=candidate")
+    _git(repository, "add", ".")
+    _git(repository, "commit", "--quiet", "-m", "plugins")
+    return _git(repository, "rev-parse", "HEAD")
+
+
+def test_full_plugins_can_come_from_a_local_repository_at_the_locked_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    root = tmp_path / "core"
+    root.mkdir()
+    lock = _write_official_plugin_lock_fixture(root)
+    source_file = root / "desktop" / "generated" / "default-config" / "plugin-sources.json"
+    source_file.parent.mkdir(parents=True)
+    source_file.write_text(
+        json.dumps(defaults_module.DESKTOP_OVERRIDES["plugin-sources.json"]), encoding="utf-8",
+    )
+    # A space checks that the path survives as a Git URL.
+    repository = tmp_path / "local plugins"
+    commit = _write_local_plugin_repository(repository)
+
+    refreshed = plugin_lock_module.resolve_latest_official_plugin_lock(root, source_file, repository=repository)
+    assert refreshed["source"] == {**lock["source"], "commit": commit}
+    assert [item["id"] for item in refreshed["plugins"]] == ["public-api"]
+    plugin_lock_module.write_official_plugin_lock(root, refreshed)
+
+    output = tmp_path / "snapshot"
+    metadata = stage_official_plugins(root, output, repository=repository)
+    # The snapshot names the official source, as one fetched from there does.
+    assert metadata["plugins"]["public-api"]["source"] == lock["source"]["url"]
+    assert metadata["plugins"]["public-api"]["trust"] == "official"
+    assert metadata["plugins"]["public-api"]["commit"] == commit
+    for path in output.rglob("*.json"):
+        assert str(tmp_path) not in path.read_text(encoding="utf-8")
+    assert "GIT_CONFIG_COUNT" not in plugin_lock_module.os.environ
+
+    # Another commit in the lock fails, even though the local repository is readable.
+    plugin_lock_module.write_official_plugin_lock(root, {**refreshed, "source": lock["source"]})
+    with pytest.raises(RuntimeError, match="Catalog 获取失败"):
+        stage_official_plugins(root, output, repository=repository)
+
+
+def test_tracked_lock_contains_every_official_plugin() -> None:
+    lock = plugin_lock_module.load_official_plugin_lock(REPO_ROOT)
+    assert {item["id"] for item in lock["plugins"]} == OFFICIAL_PLUGINS

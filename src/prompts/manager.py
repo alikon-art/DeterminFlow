@@ -13,12 +13,26 @@ import json
 import logging
 import os
 import re
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from src.resources.policy import ResourceWritePolicy
 
 from src.config import SYSTEM_PROMPT_FILE, PROMPT_HISTORY_FILE, PROMPTS_CONFIG_FILE
+from src.prompts.sections import (
+    prepare_sections_for_storage,
+    reject_non_integer_order,
+    section_for_read,
+    section_sort_order,
+)
 
 logger = logging.getLogger(__name__)
+
+BUILTIN_PROMPT_TEMPLATES = frozenset({"main", "subagent", "compressor", "cli_adapter"})
+
+
+class TemplateInUseError(ValueError):
+    """An active Agent still references the prompt template."""
 
 
 def _sanitize_json(raw: str) -> str:
@@ -39,7 +53,7 @@ _AGENT_DESCRIPTIONS = {
 }
 
 
-class PromptManager:
+class PromptManager(ResourceWritePolicy):
     """
     系统提示词管理器（统一配置源）
 
@@ -166,6 +180,9 @@ class PromptManager:
         try:
             with open(self.cache_file, "r", encoding="utf-8") as f:
                 return json.load(f)
+        except FileNotFoundError:
+            # 全新安装还没有保存过提示词，不是故障。
+            return {"prompt": "", "version": 1, "last_modified": ""}
         except (json.JSONDecodeError, IOError) as e:
             logger.error(f"读取缓存失败: {e}")
             return {"prompt": "", "version": 1, "last_modified": ""}
@@ -224,7 +241,9 @@ class PromptManager:
         config = self._read_config()
         agent_config = self._get_agent_config(config, agent_type)
         sections = agent_config.get("sections", [])
-        return sorted(sections, key=lambda s: s.get("order", 0))
+        # 读路径只替换返回值里无法和整数比较的 order。配置文件保持原样，不做迁移。
+        readable = [section_for_read(section) for section in sections]
+        return sorted(readable, key=lambda section: section_sort_order(section, 0))
 
     def get_section(self, name: str, agent_type: str = "main") -> dict | None:
         """获取单个 section"""
@@ -242,15 +261,21 @@ class PromptManager:
 
     def update_section(self, name: str, updates: dict, reason: str = "", agent_type: str = "main") -> bool:
         """更新单个 section"""
-        config = self._read_config()
-        agent_config = self._get_agent_config(config, agent_type)
-        sections = agent_config.get("sections", [])
-
+        self.assert_writable("agents", agent_type, ["sections"])
         # 过滤掉不在白名单中的字段（如 "name"），防止破坏 section 结构
         safe_updates = {k: v for k, v in updates.items() if k in self._SECTION_MUTABLE_KEYS}
         skipped = set(updates) - self._SECTION_MUTABLE_KEYS
         if skipped:
             logger.warning(f"update_section 跳过非白名单字段: {skipped}")
+        if "order" in safe_updates and safe_updates["order"] is not None:
+            safe_updates["order"] = reject_non_integer_order(safe_updates["order"])
+        else:
+            # 显式 null 与未传相同，不把 None 写进已有 section。
+            safe_updates.pop("order", None)
+
+        config = self._read_config()
+        agent_config = self._get_agent_config(config, agent_type)
+        sections = agent_config.get("sections", [])
 
         found = False
         old_content = None
@@ -307,6 +332,9 @@ class PromptManager:
 
     def update_sections(self, sections: list[dict], reason: str = "", agent_type: str = "main") -> bool:
         """批量更新 sections"""
+        self.assert_writable("agents", agent_type, ["sections"])
+        # 整包校验通过后才写历史和共享配置。任一 section 的 order 非法时，文件保持原样。
+        prepared = prepare_sections_for_storage(sections)
         # 记录历史（仅 main）
         if agent_type == "main":
             old_sections = self.get_sections("main")
@@ -320,7 +348,7 @@ class PromptManager:
 
         config = self._read_config()
         agent_config = self._get_agent_config(config, agent_type)
-        agent_config["sections"] = sections
+        agent_config["sections"] = prepared
         config["agents"][agent_type] = agent_config
         self._write_config(config)
 
@@ -330,22 +358,28 @@ class PromptManager:
 
     def add_section(self, section: dict, agent_type: str = "main") -> bool:
         """添加新 section"""
+        self.assert_writable("agents", agent_type, ["sections"])
+        incoming = dict(section)
+        if "order" in incoming and incoming["order"] is not None:
+            incoming["order"] = reject_non_integer_order(incoming["order"])
+
         config = self._read_config()
         agent_config = self._get_agent_config(config, agent_type)
         sections = agent_config.get("sections", [])
 
         # 检查是否已存在
-        if any(s.get("name") == section.get("name") for s in sections):
-            logger.error(f"Section {section.get('name')} 已存在于 {agent_type}")
+        if any(s.get("name") == incoming.get("name") for s in sections):
+            logger.error(f"Section {incoming.get('name')} 已存在于 {agent_type}")
             return False
 
-        # 设置默认值
-        section.setdefault("enabled", True)
-        section.setdefault("order", len(sections))
-        section.setdefault("cache_break", False)
-        section.setdefault("cache_break_reason", "")
+        # 未传和显式 null 都用当前长度。setdefault 不会替换已经存在的 None。
+        if "order" not in incoming or incoming["order"] is None:
+            incoming["order"] = len(sections)
+        incoming.setdefault("enabled", True)
+        incoming.setdefault("cache_break", False)
+        incoming.setdefault("cache_break_reason", "")
 
-        sections.append(section)
+        sections.append(incoming)
         agent_config["sections"] = sections
         config["agents"][agent_type] = agent_config
         self._write_config(config)
@@ -356,6 +390,7 @@ class PromptManager:
 
     def delete_section(self, name: str, agent_type: str = "main") -> bool:
         """删除 section"""
+        self.assert_writable("agents", agent_type, ["sections"])
         config = self._read_config()
         agent_config = self._get_agent_config(config, agent_type)
         sections = agent_config.get("sections", [])
@@ -394,6 +429,7 @@ class PromptManager:
 
     def rename_section(self, old_name: str, new_name: str, agent_type: str = "main") -> bool:
         """重命名 section"""
+        self.assert_writable("agents", agent_type, ["sections"])
         if not new_name.strip():
             logger.error("新名称不能为空")
             return False
@@ -447,6 +483,7 @@ class PromptManager:
 
     def update_preambles(self, preambles: dict, agent_type: str = "main") -> bool:
         """更新引导语配置"""
+        self.assert_writable("agents", agent_type, ["preambles"])
         config = self._read_config()
         agent_config = self._get_agent_config(config, agent_type)
         agent_config["preambles"] = preambles
@@ -547,22 +584,53 @@ class PromptManager:
 
     def list_agent_types(self) -> list[str]:
         """列出 prompts_config.json 中所有可用的提示词 agent 类型。
-
+        
         从配置文件动态读取，未来在 config 中新增类型后自动生效。
         """
         config = self._read_config()
         agents = config.get("agents", {})
         return sorted(agents.keys())
 
-    def delete_agent_type(self, agent_type: str) -> bool:
+    def copy_template(
+        self,
+        name: str,
+        source: str,
+        *,
+        sections: list[dict] | None,
+        template_variables: list[dict] | None,
+    ) -> None:
+        """Store a user template built from a source and optional draft fields."""
+        self.assert_writable("agents", name, operation="create")
+        config = self._read_config()
+        agents = config["agents"]
+        if name in agents:
+            raise FileExistsError(name)
+        if source not in agents:
+            raise KeyError(source)
+        template = deepcopy(agents[source])
+        if sections is not None:
+            template["sections"] = sections
+        if template_variables is not None:
+            template["template_variables"] = template_variables
+        agents[name] = template
+        self._write_config(config)
+
+    def delete_agent_type(self, agent_type: str, *, agent_configs: dict | None = None) -> bool:
         """删除指定 agent 类型的提示词模板（从 prompts_config.json 中移除）。"""
-        if agent_type in ("main", "subagent", "compressor"):
+        self.assert_writable("agents", agent_type, operation="delete")
+        if agent_type in BUILTIN_PROMPT_TEMPLATES:
             raise ValueError(f"不能删除内置模板: {agent_type}")
         config = self._read_config()
         agents = config.get("agents", {})
         if agent_type not in agents:
             logger.warning(f"Agent 类型 '{agent_type}' 不存在")
             return False
+        references = sorted(
+            name for name, definition in (agent_configs or {}).items()
+            if definition.get("prompt_template", "subagent") == agent_type
+        )
+        if references:
+            raise TemplateInUseError(f"模板 '{agent_type}' 仍被智能体引用: {', '.join(references)}")
         del agents[agent_type]
         config["agents"] = agents
         self._write_config(config)
@@ -582,10 +650,10 @@ class PromptManager:
 
     def get_template_variables(self, agent_type: str) -> list[dict]:
         """获取指定 agent 类型的自定义变量块声明。
-
+        
         Args:
             agent_type: 提示词模板名（包括 Extension 提供的模板）
-
+        
         Returns:
             变量块声明列表，每个元素包含 key, name, description, default, required
         """
@@ -613,14 +681,15 @@ class PromptManager:
 
     def update_template_variables(self, template_variables: list[dict], agent_type: str) -> bool:
         """更新指定 agent 类型的自定义变量块声明。
-
+        
         Args:
             template_variables: 变量块声明列表
             agent_type: 提示词模板名
-
+        
         Returns:
             是否更新成功
         """
+        self.assert_writable("agents", agent_type, ["template_variables"])
         config = self._read_config()
         agent_config = self._get_agent_config(config, agent_type)
         agent_config["template_variables"] = template_variables

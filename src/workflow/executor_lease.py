@@ -23,13 +23,13 @@ class ExecutorProcessLease:
             raise ExecutorLeaseUnavailable("Executor lease path must not be a symlink")
         handle = self.path.open("a+b")
         os.chmod(self.path, 0o600)
+        # Check the size only: Windows refuses to read a byte another process locked.
+        if os.fstat(handle.fileno()).st_size == 0:
+            handle.write(b"0")
+            handle.flush()
         deadline = time.monotonic() + timeout
         while True:
             try:
-                handle.seek(0, os.SEEK_END)
-                if handle.tell() == 0:
-                    handle.write(b"0")
-                    handle.flush()
                 self._lock(handle)
                 self._handle = handle
                 return

@@ -46,6 +46,7 @@ class NodeContext:
         default=None,
         repr=False,
     )
+    execution_target: str = "local"
 
 
 @dataclass
@@ -60,6 +61,18 @@ class NodeResult:
     stderr: str = ""                                      # 脚本节点标准错误全文
     token_usage: dict | None = None                       # LLM token 消耗（按 model_id 分组的累计数据）
     token_usage_calls: list[dict] = field(default_factory=list)  # 调用级 Token 账本
+    output_retry_context: dict = field(default_factory=dict)
+    moderation_recovery: dict | None = None
+    checkpoint_turn_id: str | None = None
+    error_info: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.status not in {"failed", "failure"}:
+            self.error_info = {}
+            return
+        from src.agent.session_errors import workflow_agent_failure_info
+
+        self.error_info = workflow_agent_failure_info(error=self.error, error_info=self.error_info)
 
 
 # ============================================================
@@ -126,7 +139,7 @@ def push_node_status(
 
     engine.py 和 nodes/agent.py 原各自定义 _push_node_status，
     逻辑完全相同。提取为公共函数消除重复。
-
+    
     parent_node_id: 子流程内部节点时，标记所属父节点 ID。
     """
     try:

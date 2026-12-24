@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .base import BaseNodePlugin, NodeContext, NodeResult
+from ..checkpoint_recovery import checkpoint_state, RESUME_REQUIRED
 from ..definition import (
     resolve_placeholders, NodeExecutionState, WorkflowDef, _now_iso,
 )
@@ -22,6 +23,7 @@ from ..failure_policy import (
     AUTO_RETRY_TRIGGER,
     MANUAL_RETRY_TRIGGER,
     begin_node_attempt,
+    clear_completed_recovery,
     normalize_node_status,
     prepare_node_retry,
     record_attempt,
@@ -391,6 +393,14 @@ class SubprocessNode(BaseNodePlugin):
                 upstream_summary = "\n\n".join(upstream_summary_parts)
 
                 if normalized == "failed":
+                    # Unfinished native work waits for the owner. A child that
+                    # was still running on its own checkpoint does too, even
+                    # when the native graph has already finished. A completed
+                    # graph that failed ordinary validation can open a new Session.
+                    if await checkpoint_state(child_state) or str(
+                        child_state.error or ""
+                    ).startswith("checkpoint_resume_required:"):
+                        return RESUME_REQUIRED
                     parent_trigger = parent_ctx.node_state.next_attempt_trigger
                     retry_trigger = (
                         parent_trigger
@@ -442,6 +452,7 @@ class SubprocessNode(BaseNodePlugin):
                     checkpoint=parent_ctx.checkpoint,
                     owner_environment=child_owner_environment,
                     workflow_environment=workflow_environment,
+                    execution_target=parent_ctx.execution_target,
                 )
                 await self._checkpoint(parent_ctx)
 
@@ -465,7 +476,11 @@ class SubprocessNode(BaseNodePlugin):
                 child_state.completed_at = _now_iso()
                 child_state.summary = result.summary
                 child_state.status = normalize_node_status(result.status)
+                child_state.checkpoint_turn_id = result.checkpoint_turn_id
                 child_state.error = result.error
+                child_state.output_retry_context = deepcopy(result.output_retry_context)
+                if result.moderation_recovery is not None:
+                    child_state.moderation_recovery = deepcopy(result.moderation_recovery)
                 child_state.outputs = (
                     result.outputs or {}
                     if child_state.status == "completed" else {}
@@ -504,11 +519,11 @@ class SubprocessNode(BaseNodePlugin):
 
                 if result.session_id:
                     child_state.session_id = result.session_id
-                child_state = record_attempt(
+                child_state = clear_completed_recovery(record_attempt(
                     child_state,
                     status=child_state.status,
                     completed_at=child_state.completed_at,
-                )
+                ))
                 child_states[child_node_id] = child_state
 
                 self._push_child_node_status(

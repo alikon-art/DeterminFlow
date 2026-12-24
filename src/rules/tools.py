@@ -58,7 +58,7 @@ def create_get_rules_tool(rule_manager: "RuleManager"):
                 for rule in rules:
                     parts.append(f"## {rule.name} ({rule.id})")
                     parts.append(f"**描述**: {rule.description}")
-
+                    
                     # 从 config 获取 agent_types 和 workflow_only
                     if rule_manager.config_manager:
                         agent_types = rule_manager.config_manager.get_agent_types(rule.id)
@@ -66,11 +66,11 @@ def create_get_rules_tool(rule_manager: "RuleManager"):
                             parts.append(f"**适用**: {', '.join(agent_types)}")
                         else:
                             parts.append(f"**适用**: 所有 agent 类型")
-
+                        
                         wf_only = rule_manager.config_manager.get_workflow_only(rule.id)
                         if wf_only:
                             parts.append("**作用域**: 仅工作流")
-
+                        
                         # 展示所属分组
                         group_ids = rule_manager.config_manager.get_rule_group_ids(rule.id)
                         if group_ids:
@@ -79,7 +79,7 @@ def create_get_rules_tool(rule_manager: "RuleManager"):
                                 g = rule_manager.config_manager.get_group(gid)
                                 group_labels.append(g["name"] if g else gid)
                             parts.append(f"**分组**: {', '.join(group_labels)}")
-
+                    
                     parts.append("")
 
                 parts.append("---\n")

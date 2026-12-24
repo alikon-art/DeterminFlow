@@ -8,6 +8,8 @@ from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from openai import BadRequestError, OpenAIError
 
+from src.core.turn_inputs import is_turn_start_message
+
 logger = logging.getLogger(__name__)
 
 CONTENT_RISK_MSG = "Content Exists Risk"
@@ -49,27 +51,15 @@ class ContentSafetyDiagnostic:
                 diagnostic_steps=self._steps,
             )
 
-        # 分离 system prompt、用户消息、历史消息
-        sys_msg = None
-        user_msg = None
-        history_msgs: list[BaseMessage] = []
-
-        for msg in msgs:
-            if isinstance(msg, SystemMessage):
-                sys_msg = msg
-            elif isinstance(msg, HumanMessage):
-                user_msg = msg
-            else:
-                history_msgs.append(msg)
-
-        #
-        # Phase 1: 测试 [sys_msg + user_msg] 是否触发
-        #
-        phase1_msgs = []
-        if sys_msg:
-            phase1_msgs.append(sys_msg)
-        if user_msg:
-            phase1_msgs.append(user_msg)
+        # Keep all user inputs in the latest turn. Earlier user inputs are
+        # part of the history tested in phase 2, along with tools and replies.
+        start = next((index for index in range(len(msgs) - 1, -1, -1)
+                      if is_turn_start_message(msgs[index])), len(msgs))
+        sys_msg = next((msg for msg in reversed(msgs) if isinstance(msg, SystemMessage)), None)
+        user_msgs = [msg for msg in msgs[start:] if isinstance(msg, HumanMessage)]
+        user_ids = {id(msg) for msg in user_msgs}
+        history_msgs = [msg for msg in msgs if not isinstance(msg, SystemMessage) and id(msg) not in user_ids]
+        phase1_msgs = ([sys_msg] if sys_msg else []) + user_msgs
 
         phase1_pass = await self._test_subset(phase1_msgs, "系统提示词 + 用户消息（不含历史）")
         self._add_step(1, "系统提示词 + 用户消息", "通过" if phase1_pass else "拦截")
@@ -84,7 +74,7 @@ class ContentSafetyDiagnostic:
                     summary="无法定位：基础消息和系统提示词均正常，但无历史消息可排查",
                     diagnostic_steps=self._steps,
                 )
-            return await self._diagnose_history(sys_msg, user_msg, history_msgs)
+            return await self._diagnose_history(phase1_msgs, history_msgs)
 
         #
         # Phase 2: [sys_msg + user_msg] 触发 → 测试单独 sys_msg
@@ -107,7 +97,7 @@ class ContentSafetyDiagnostic:
         #
         # Phase 3: 系统提示词通过 → 用户消息有问题
         #
-        if not user_msg:
+        if not user_msgs:
             # 边缘情况：没有用户消息但触发了审查
             return DiagnosticResult(
                 triggered_by="unknown",
@@ -117,31 +107,16 @@ class ContentSafetyDiagnostic:
                 diagnostic_steps=self._steps,
             )
 
-        # 测试用户消息是否包含了 SYSTEM_INJECTION
-        user_content = str(user_msg.content) if hasattr(user_msg, 'content') else ""
-        has_injection = "<SYSTEM_INJECTION>" in user_content
-
-        if has_injection:
-            # 分离注入内容，测试纯用户消息
-            pure_user_content = user_content
-            marker = "<USER_MESSAGE>"
-            marker_idx = user_content.find(marker)
-            if marker_idx != -1:
-                pure_user_content = user_content[marker_idx + len(marker):].strip()
-            else:
-                # 没有 USER_MESSAGE 标记，去掉 SYSTEM_INJECTION 部分
-                inj_end = user_content.find("</SYSTEM_INJECTION>")
-                if inj_end == -1:
-                    inj_end = user_content.find("<USER_MESSAGE>")
-                if inj_end != -1:
-                    pure_user_content = user_content[inj_end:].lstrip()
-
-            pure_user_msg = HumanMessage(content=pure_user_content)
-
-            test_msgs = []
-            if sys_msg:
-                test_msgs.append(sys_msg)
-            test_msgs.append(pure_user_msg)
+        user_content = "\n".join(str(msg.content) for msg in user_msgs)
+        if any("<SYSTEM_INJECTION>" in str(msg.content) for msg in user_msgs):
+            pure_inputs = []
+            for msg in user_msgs:
+                content = str(msg.content)
+                marker = "<USER_MESSAGE>" if "<USER_MESSAGE>" in content else "</SYSTEM_INJECTION>"
+                pure = msg.additional_kwargs.get("display_content", content.split(marker, 1)[-1].strip())
+                pure_inputs.append(HumanMessage(content=pure) if "<SYSTEM_INJECTION>" in content else msg)
+            pure_user_content = "\n".join(str(msg.content) for msg in pure_inputs)
+            test_msgs = ([sys_msg] if sys_msg else []) + pure_inputs
 
             pure_pass = await self._test_subset(test_msgs, "系统提示词 + 用户消息（去注入）")
             self._add_step(3, "系统提示词 + 用户消息（移除注入内容）", "通过" if pure_pass else "拦截")
@@ -177,8 +152,7 @@ class ContentSafetyDiagnostic:
 
     async def _diagnose_history(
         self,
-        sys_msg: BaseMessage | None,
-        user_msg: BaseMessage | None,
+        base: list[BaseMessage],
         history_msgs: list[BaseMessage],
     ) -> DiagnosticResult:
         """对历史消息做二分排除，定位具体是哪条历史消息触发审查"""
@@ -188,12 +162,8 @@ class ContentSafetyDiagnostic:
         while left <= right:
             mid = (left + right) // 2
             # 测试包含历史 [left..mid] 的消息集
-            test_msgs = []
-            if sys_msg:
-                test_msgs.append(sys_msg)
-            test_msgs.extend(history_msgs[left:mid + 1])
-            if user_msg:
-                test_msgs.append(user_msg)
+            selected = {id(msg) for msg in [*base, *history_msgs[left:mid + 1]]}
+            test_msgs = [msg for msg in self._messages if id(msg) in selected]
 
             desc = f"二分排除 - 包含历史消息 [{left}..{mid}] (共 {mid - left + 1} 条)"
             blocked = not await self._test_subset(test_msgs, desc)

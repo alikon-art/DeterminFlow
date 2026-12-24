@@ -3,12 +3,9 @@ name: prompt-template-guide
 description: >-
   查看、创建、修改、删除或排查 DeterminFlow Prompt Template 与 system prompt section 时必须加载此技能；也适用于 section 顺序、workflow_only/chat_only、cache break、自定义 template_variables、系统变量渲染以及 Agent Definition 的 prompt_template 绑定。
 metadata:
-  display_name: prompt-template-guide
-  version: 1.0.0
-  author: system
-  category: general
-  priority: 50
-  workflow_only: false
+  version: 1.0.1
+  author: DeterminFlow
+  language: zh-CN
 ---
 
 # Prompt Template 指南
@@ -20,7 +17,8 @@ metadata:
 `template_variables`。`data/system_prompt.json` 是 main Prompt 缓存，
 `data/prompt_history.json` 是修改历史，二者都不是编辑源。
 
-Agent Definition 的 `prompt_template` 引用模板 key。涉及 Agent 类型或工具权限时加载
+新智能体对应一份同名提示词，角色差异写入自己的提示词。
+Agent Definition 的 `prompt_template` 继续支持引用已有共享模板。涉及 Agent 类型或工具权限时加载
 `agent-definition-guide`；涉及 Workflow 节点变量块时同时加载 `workflow-guide`。
 
 ## 修改前检查
@@ -87,8 +85,7 @@ Workflow Agent 节点通过 `node_params.template_values` 给自定义变量块�
 ## 设计原则
 
 - 一个 section 只承担一个稳定职责，名称描述目的，不描述临时内容。
-- 通用行为放模板，某个 Agent 类型的短差异放 Agent Definition
-  `system_prompt_template`，单次任务上下文放任务消息。
+- 将角色差异写进智能体的同名提示词，将单次任务的角色、要求和上下文写进任务消息。
 - 通过结构和工具描述传递已知信息，避免在多个 section 重复同一规则。
 - `order` 留出间隔不是必要设计；排序只依赖数值。
 - 修改时优先 patch 单个 section，避免覆盖其他并发配置变更。
@@ -104,7 +101,7 @@ Workflow Agent 节点通过 `node_params.template_values` 给自定义变量块�
 
 ## 常见错误
 
-- 把模板名与 Agent 类型强制同名：它们可以不同，但引用必须存在。
+- 修改旧智能体的共享提示词前，先核对会受影响的其他智能体。
 - 编辑 `data/system_prompt.json`：下次重建会覆盖。
 - 在 section 中直接写 `{{workflow_input}}` 却未声明自定义变量块。
 - 删除 section 后仍有工具或治理指令引用其语义。

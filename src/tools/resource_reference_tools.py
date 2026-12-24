@@ -29,7 +29,7 @@ def read_session_messages(session_manager, session_id: str, offset: int = 0,
     """Read live/cold history without creating a graph, invoking or exporting."""
     context = get_session_context()
     caller = session_manager.get_session(context.get("session_id", ""))
-    if caller is None or caller.session_type != "main":
+    if context.get("session_type") == "sub" or caller is None or caller.session_type != "main":
         return {"error": "只有主会话可以读取其他会话的历史"}
     target = session_manager.get_session(session_id)
     if target is None:

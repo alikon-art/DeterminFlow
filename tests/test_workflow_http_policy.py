@@ -107,7 +107,7 @@ def test_pre_start_forwards_explicit_main_takeover():
     assert PreStartRequest().main_takeover is False
 
 
-def test_create_task_forwards_predefined_node_model_overrides():
+def test_create_task_forwards_request_options():
     class TaskManager(FakeManager):
         def __init__(self):
             super().__init__("public")
@@ -127,58 +127,18 @@ def test_create_task_forwards_predefined_node_model_overrides():
     result = asyncio.run(create_task_route(
         "wf-user",
         request,
-        TaskCreateRequest(
-            node_model_overrides={"writer": "provider-a:model-a"},
-            node_model_params_overrides={
-                "writer": {"temperature": 0.4, "provider_owned": {"x": 1}},
-            },
-        ),
+        TaskCreateRequest(parameter_values={"topic": "demo"}, disabled_node_ids=["review"]),
     ))
 
     assert result == {"task_id": "task-1"}
     assert manager.calls == [("wf-user", {
         "from_node_id": None,
-        "parameter_values": None,
-        "node_model_overrides": {"writer": "provider-a:model-a"},
-        "node_model_params_overrides": {
-            "writer": {"temperature": 0.4, "provider_owned": {"x": 1}},
-        },
-        "disabled_node_ids": None,
+        "parameter_values": {"topic": "demo"},
+        "disabled_node_ids": ["review"],
         "scheme_id": None,
         "selected_node_ids": None,
         "workspace_override": None,
     })]
-
-
-def test_create_task_maps_model_override_validation_to_http_422():
-    class TaskManager(FakeManager):
-        def create_task(self, workflow_id: str, **kwargs):
-            return {
-                "success": False,
-                "error": "workflow_model_not_found",
-                "message": "Provider provider-a 未配置模型 model-x",
-            }
-
-    request = SimpleNamespace(
-        app=SimpleNamespace(
-            state=SimpleNamespace(workflow_manager=TaskManager("public")),
-        ),
-    )
-
-    with pytest.raises(HTTPException) as captured:
-        asyncio.run(create_task_route(
-            "wf-user",
-            request,
-            TaskCreateRequest(
-                node_model_overrides={"writer": "provider-a:model-x"},
-            ),
-        ))
-
-    assert captured.value.status_code == 422
-    assert captured.value.detail == {
-        "code": "workflow_model_not_found",
-        "message": "Provider provider-a 未配置模型 model-x",
-    }
 
 
 def test_unknown_http_execution_policy_fails_closed():

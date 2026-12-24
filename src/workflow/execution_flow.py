@@ -16,7 +16,6 @@ from .condition_parser import evaluate_condition
 from .definition import (
     NodeExecutionState,
     WorkflowDef,
-    WorkflowRunRecord,
     WorkflowTask,
     _now_iso,
     resolve_placeholders,
@@ -39,95 +38,11 @@ def _retry_deadline(interval_seconds: int) -> str:
     return (now + timedelta(seconds=max(0, interval_seconds))).isoformat()
 
 
-def _with_rejection_feedback(node_def, node_state: NodeExecutionState):
-    if node_def.node_type != "agent" or not node_state.rejection_history:
-        return node_def
-    event = node_state.rejection_history[-1]
-    if event.get("resolution") != "retrying":
-        return node_def
-    retry_index = int(event.get("retry_index") or 0)
-    max_retries = int(event.get("max_retries") or 0)
-    reason = str(event.get("reason") or "")
-    retry_message = (
-        f"{node_def.first_message}\n\n"
-        f"## 下游校验反馈\n\n"
-        f"这是第 {retry_index}/{max_retries} 次重试。\n"
-        f"拒绝原因: {reason}\n\n"
-        "请根据反馈重新完成完整任务，并按原要求提交产出。"
-    )
-    return replace(node_def, first_message=retry_message)
-
-
-def _update_rejection_retry_audit(
-    state: NodeExecutionState,
-    *,
-    previous_call_ids: set[str],
-    will_retry: bool,
-) -> None:
-    if not state.rejection_history:
-        return
-    event = state.rejection_history[-1]
-    if event.get("resolution") != "retrying":
-        return
-    retry_calls = [
-        item
-        for item in state.token_usage_calls
-        if str(item.get("call_id", "")) not in previous_call_ids
-    ]
-    known_call_ids = {
-        str(item) for item in event.get("retry_call_ids") or [] if item
-    }
-    for item in retry_calls:
-        call_id = str(item.get("call_id") or "")
-        if call_id:
-            known_call_ids.add(call_id)
-    if state.session_id:
-        event["retry_session_id"] = state.session_id
-    event["retry_call_ids"] = sorted(known_call_ids)
-    if will_retry:
-        event["resolution"] = "retrying"
-        event["resolved_at"] = None
-        return
-    event["resolution"] = (
-        "failed" if normalize_node_status(state.status) == "failed" else "passed"
-    )
-    event["resolved_at"] = _now_iso()
-
-
-def _retract_rejected_node_outputs(
-    parameter_values: dict,
-    state: NodeExecutionState,
-    shared_ws: Path | None,
-) -> None:
-    """撤回被下游拒绝的变量和工作空间文件，避免失败后继续传播。"""
-    rejected_outputs = dict(state.outputs)
-    for key, value in rejected_outputs.items():
-        if parameter_values.get(key) != value:
-            continue
-        if key in state.input_snapshot:
-            parameter_values[key] = deepcopy(state.input_snapshot[key])
-        else:
-            parameter_values.pop(key, None)
-
-    raw_path = rejected_outputs.get("_output_file")
-    if not raw_path or shared_ws is None:
-        return
-    workspace = shared_ws.resolve()
-    candidate = Path(str(raw_path))
-    if not candidate.is_absolute():
-        candidate = workspace / candidate
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(workspace) or not resolved.is_file():
-        return
-    try:
-        resolved.unlink()
-    except OSError:
-        logger.warning(
-            "无法撤回被拒绝的 Workflow 输出文件: node=%s path=%s",
-            state.node_id,
-            resolved,
-            exc_info=True,
-        )
+from .rejection_feedback import (
+    _with_rejection_feedback,
+    _update_rejection_retry_audit,
+    _retract_rejected_node_outputs,
+)
 
 
 class WorkflowFlowMixin:
@@ -157,7 +72,6 @@ class WorkflowFlowMixin:
         parent_id: str,
         on_node_started: Callable,
         needs_approval: bool,
-        run_record: WorkflowRunRecord,
         start_index: int = 0,
         stop_before_node_id: str | None = None,
     ) -> str:
@@ -197,7 +111,6 @@ class WorkflowFlowMixin:
                     parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
                 )
                 if outcome in {"failed", "retry_waiting"}:
                     return outcome
@@ -218,7 +131,6 @@ class WorkflowFlowMixin:
                         parent_id=parent_id,
                         on_node_started=on_node_started,
                         needs_approval=needs_approval,
-                        run_record=run_record,
                     )
                     if outcome in {"failed", "retry_waiting"}:
                         return outcome
@@ -234,7 +146,6 @@ class WorkflowFlowMixin:
                     parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
                 )
                 if outcome in {"failed", "retry_waiting"}:
                     return outcome
@@ -268,7 +179,6 @@ class WorkflowFlowMixin:
                     parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
                 )
                 if outcome in {"failed", "retry_waiting"}:
                     return outcome
@@ -289,7 +199,11 @@ class WorkflowFlowMixin:
                     parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
+                    previous_node_id=(
+                        str(execution_plan[plan_index - 1].get("node_id") or "")
+                        if plan_index > 0 and execution_plan[plan_index - 1].get("type") == "node"
+                        else ""
+                    ),
                 )
                 if outcome in {"failed", "retry_waiting"}:
                     return outcome
@@ -337,7 +251,7 @@ class WorkflowFlowMixin:
         node_ids: list[str], disabled_ids: set[str],
         shared_ws: Path | None, parent_id: str,
         on_node_started: Callable, needs_approval: bool,
-        run_record: WorkflowRunRecord,
+        previous_node_id: str = "",
     ) -> str:
         """执行一串串行节点序列。返回 "completed" | "failed"。
 
@@ -405,10 +319,11 @@ class WorkflowFlowMixin:
             reject_accept_lock = Lock()
             reject_accepted = False
             rejected_upstream_id = ""
+            rejection_reason = ""
 
             # 定义 reject_upstream 回调
             def _on_reject_upstream(downstream_session_id: str, reason: str, target_node_id: str = "") -> dict:
-                nonlocal reject_accepted, rejected_upstream_id
+                nonlocal reject_accepted, rejected_upstream_id, rejection_reason
                 """处理下游节点拒绝上游产出的回调。"""
                 with reject_accept_lock:
                     if reject_accepted:
@@ -424,25 +339,16 @@ class WorkflowFlowMixin:
                             "message": message,
                         }
 
-                    # 确定目标上游节点：优先显式 target_node_id，其次从 definition.edges 查找
-                    if target_node_id:
-                        upstream_id = target_node_id
-                    else:
-                        # 从 workflow definition 的 edges 中查找当前节点的上游
-                        upstream_ids = [e.source for e in definition.edges if e.target == node_id]
-                        # 排除 START 和网关节点
-                        gateway_ids = {g.id for g in definition.gateways}
-                        upstream_ids = [uid for uid in upstream_ids if uid != "__start__" and uid not in gateway_ids]
-                        if upstream_ids:
-                            upstream_id = upstream_ids[0]  # 取第一个上游可执行节点
-                        else:
-                            message = f"reject_upstream: 从 definition.edges 无法确定上游节点 (node={node_id})"
-                            logger.warning(message)
-                            return {"success": False, "message": message}
+                    # 目标只来自当前执行序列，不从 edges 或其他分支猜测。
+                    upstream_id = ids[i - 1] if i > 0 else previous_node_id
+                    if not upstream_id:
+                        return {"success": False, "message": "reject_upstream: 当前分支没有紧邻的前一个节点"}
+                    if target_node_id and target_node_id != upstream_id:
+                        return {"success": False, "message": f"reject_upstream: 只能打回紧邻的前一个节点 {upstream_id}"}
 
                     upstream_state = task.node_states.get(upstream_id)
-                    if not upstream_state:
-                        message = f"reject_upstream: 上游节点 {upstream_id} 尚未执行"
+                    if not upstream_state or normalize_node_status(upstream_state.status) != "completed":
+                        message = f"reject_upstream: 前一个节点 {upstream_id} 没有已完成的产出"
                         logger.warning(message)
                         return {"success": False, "message": message}
 
@@ -456,6 +362,7 @@ class WorkflowFlowMixin:
                     upstream_state.reject_upstream_count += 1
                     reject_accepted = True
                     rejected_upstream_id = upstream_id
+                    rejection_reason = reason
                     error_codes = sorted(set(re.findall(r"\[([a-z][a-z0-9_]*)\]", reason)))
                     prior_iteration_rejections = sum(
                         len(item.get("rejection_history") or [])
@@ -484,27 +391,24 @@ class WorkflowFlowMixin:
                         "retry_session_id": "",
                         "retry_call_ids": [],
                     })
-                    upstream_state.status = "failed"
-                    upstream_state.error = (
-                        f"输出校验失败（来自节点 {node_id}）: {reason}"
+                    from .retry_context import capture_rejected_output
+                    upstream_state.output_retry_context = capture_rejected_output(
+                        upstream_node, upstream_state, shared_ws, reason,
                     )
-                    upstream_state.completed_at = _now_iso()
-                    upstream_state = record_attempt(
-                        upstream_state,
-                        status="failed",
-                        completed_at=upstream_state.completed_at,
-                    )
+                    # Validator 的后续 checkpoint 不能继续公布已拒绝的 completed 结果。
+                    upstream_state.status = "running"
+                    upstream_state.completed_at = None
                     task.node_states[upstream_id] = upstream_state
                     task.node_states[node_id] = node_state
 
                     logger.info(
-                        "reject_upstream: 上游节点 %s 当前 attempt 被判定失败",
+                        "reject_upstream: 已接受对前一个节点 %s 的校验反馈",
                         upstream_id,
                     )
                     return {
                         "success": True,
                         "message": (
-                            f"已将上游节点 {upstream_id} 的当前 attempt 标记为失败"
+                            f"已接受对前一个节点 {upstream_id} 的校验反馈"
                         ),
                         "upstream_id": upstream_id,
                         "attempt": upstream_state.attempt_count,
@@ -538,11 +442,11 @@ class WorkflowFlowMixin:
                 needs_approval=needs_approval,
                 on_reject_upstream=_on_reject_upstream,
                 on_node_checkpoint=_on_node_checkpoint,
+                execution_target=task.execution_target,
             )
             async with self._node_state_lock:
                 task.node_states[node_id] = exec_state
             node_state = exec_state
-            run_record.node_executions.append(exec_state)
             _update_rejection_retry_audit(
                 exec_state,
                 previous_call_ids=attempt_call_ids,
@@ -558,137 +462,201 @@ class WorkflowFlowMixin:
                 task.task_id,
             )
 
-            # 检查是否有 reject_upstream 调用，需要回滚
             if reject_accepted:
-                # 从 workflow definition 查找真实上游节点
                 upstream_id = rejected_upstream_id
-                if not upstream_id:
-                    all_upstream = [e.source for e in definition.edges if e.target == node_id]
-                    gw_ids = {g.id for g in definition.gateways}
-                    real_upstream_ids = [uid for uid in all_upstream if uid != "__start__" and uid not in gw_ids]
-                    upstream_id = real_upstream_ids[0] if real_upstream_ids else ""
+                upstream_state = task.node_states[upstream_id]
+                upstream_node_def = definition.get_node(upstream_id)
+                _retract_rejected_node_outputs(task.parameter_values, upstream_state, shared_ws)
+                upstream_state.outputs = {}
+                upstream_state.stdout = ""
+                upstream_state.stderr = ""
 
-                if not upstream_id:
-                    logger.warning(f"reject_upstream 回滚: 未找到上游节点 (node={node_id})，跳过回滚")
+                # Validator 完成本次检查，等待前一个节点的新产出。
+                validator_attempt = record_attempt(
+                    replace(node_state, status="completed", error=""),
+                    status="completed", completed_at=node_state.completed_at or _now_iso(),
+                )
+                node_state = replace(
+                    deepcopy(validator_attempt), status="pending", rejection_reason="",
+                    completed_at=None, session_id="", checkpoint_turn_id=None,
+                    error="", summary="", outputs={}, stdout="", stderr="",
+                )
+                task.node_states[node_id] = node_state
+                repairs = upstream_state.output_repair_history
+                if repairs and repairs[-1].get("resolution") == "awaiting_validation":
+                    repairs[-1].update(resolution="failed", completed_at=_now_iso())
+                from .nodes.agent import AgentNode
+                repair_session = (
+                    AgentNode._resolve_session(self._session_manager, upstream_state.session_id)
+                    if upstream_node_def.node_type == "agent" and upstream_state.session_id else None
+                )
+                prior_calls = {
+                    str(item.get("call_id", "")) for item in upstream_state.token_usage_calls
+                }
+                if (repair_session is not None
+                        and upstream_state.output_repair_count < upstream_node_def.output_repair_max_count):
+                    upstream_state.output_repair_count += 1
+                    repairs.append({
+                        "attempt_number": upstream_state.attempt_count,
+                        "repair_index": upstream_state.output_repair_count,
+                        "validator_node_id": node_id,
+                        "reason": rejection_reason,
+                        "session_id": upstream_state.session_id,
+                        "resolution": "repairing",
+                        "started_at": _now_iso(),
+                    })
+
+                    async def repair_checkpoint(state):
+                        async with self._node_state_lock:
+                            task.node_states[upstream_id] = state
+                        await self._save_task_state(definition.workflow_id, task)
+                        self._push_wf_task_update(definition.workflow_id, task)
+
+                    upstream_state = await self._execute_node(
+                        definition, upstream_node_def, upstream_state, shared_ws,
+                        parent_id=parent_id, on_node_started=on_node_started,
+                        parameter_values=task.parameter_values, node_states=task.node_states,
+                        workflow_id=definition.workflow_id, task_id=task.task_id, task_name=task.name,
+                        execution_order=ids, node_index=max(0, i - 1), needs_approval=needs_approval,
+                        on_node_checkpoint=repair_checkpoint, output_repair_feedback=rejection_reason,
+                        execution_target=task.execution_target,
+                    )
+                    upstream_state.output_repair_history[-1].update(
+                        resolution=("awaiting_validation" if upstream_state.status == "completed" else "failed"),
+                        checkpoint_turn_id=upstream_state.checkpoint_turn_id,
+                        completed_at=_now_iso(),
+                    )
                 else:
-                    upstream_state = task.node_states.get(upstream_id)
-                    upstream_node_def = definition.get_node(upstream_id)
-                    if not upstream_state or upstream_node_def is None:
-                        logger.warning(f"reject_upstream 回滚: 上游节点 {upstream_id} 不存在")
-                        return "failed"
-                    else:
-                        _retract_rejected_node_outputs(
-                            task.parameter_values,
-                            upstream_state,
-                            shared_ws,
+                    upstream_state.status = "failed"
+                    upstream_state.error = f"输出校验失败（来自节点 {node_id}）: {rejection_reason}"
+                    upstream_state.completed_at = _now_iso()
+                    upstream_state = record_attempt(upstream_state, status="failed")
+                task.node_states[upstream_id] = upstream_state
+                _update_rejection_retry_audit(
+                    upstream_state, previous_call_ids=prior_calls,
+                    will_retry=(upstream_state.status == "completed" or can_auto_retry(upstream_node_def, upstream_state)),
+                )
+                if upstream_state.status == "failed":
+                    outcome, upstream_state = await self._apply_failed_node_policy(
+                        definition=definition, task=task, node_def=upstream_node_def, state=upstream_state,
+                    )
+                    if outcome in {"retry_waiting", "failed"}:
+                        return outcome
+                    node_state.status = "skipped"
+                    node_state.is_skipped = True
+                    node_state.completed_at = _now_iso()
+                    task.node_states[node_id] = node_state
+                    i += 1
+                await self._save_task_state(definition.workflow_id, task)
+                self._push_wf_task_update(definition.workflow_id, task)
+                continue
+
+            # 只有下游接受新产出后，修正轮才算通过校验。
+            if normalize_node_status(exec_state.status) == "completed":
+                previous_id = ids[i - 1] if i > 0 else previous_node_id
+                previous = task.node_states.get(previous_id)
+                if previous and previous.output_repair_history:
+                    repair = previous.output_repair_history[-1]
+                    if (repair.get("resolution") == "awaiting_validation"
+                            and repair.get("validator_node_id") == node_id):
+                        repair.update(resolution="passed", completed_at=_now_iso())
+                        _update_rejection_retry_audit(previous, previous_call_ids={
+                            str(item.get("call_id", "")) for item in previous.token_usage_calls
+                        }, will_retry=False)
+
+            if exec_state.status == "rejected":
+                feedback = exec_state.error
+                limit_reached = False
+                if node_def.node_type == "approval":
+                    node_state.rejection_count += 1
+                    limit_reached = node_state.rejection_count >= MAX_REJECTION_COUNT
+                    upstream_id = ids[i - 1] if i > 0 else previous_node_id
+                    upstream_node_def = definition.get_node(upstream_id) if upstream_id else None
+                    upstream_state = task.node_states.get(upstream_id) if upstream_id else None
+                    from .nodes.agent import AgentNode
+                    repair_session = (
+                        AgentNode._resolve_session(self._session_manager, upstream_state.session_id)
+                        if (
+                            not limit_reached
+                            and upstream_node_def is not None
+                            and upstream_node_def.node_type == "agent"
+                            and upstream_state is not None
+                            and upstream_state.session_id
+                            and normalize_node_status(upstream_state.status) == "completed"
                         )
+                        else None
+                    )
+                    if repair_session is not None:
+                        # 与 Validator 打回相同：上游在原会话按审批意见修正，完成后重新审批。
+                        repair_reason = (
+                            f"审批驳回（第 {node_state.rejection_count}/{MAX_REJECTION_COUNT} 次）: {feedback}"
+                        )
+                        _retract_rejected_node_outputs(task.parameter_values, upstream_state, shared_ws)
                         upstream_state.outputs = {}
                         upstream_state.stdout = ""
                         upstream_state.stderr = ""
-                        will_auto_retry = can_auto_retry(
-                            upstream_node_def,
-                            upstream_state,
+                        repairs = upstream_state.output_repair_history
+                        if repairs and repairs[-1].get("resolution") == "awaiting_validation":
+                            repairs[-1].update(resolution="failed", completed_at=_now_iso())
+                        # 修正次数也是原会话修正轮次的身份，审批驳回同样累加。
+                        upstream_state.output_repair_count += 1
+                        repairs.append({
+                            "attempt_number": upstream_state.attempt_count,
+                            "repair_index": upstream_state.output_repair_count,
+                            "validator_node_id": node_id,
+                            "reason": repair_reason,
+                            "session_id": upstream_state.session_id,
+                            "resolution": "repairing",
+                            "started_at": _now_iso(),
+                        })
+                        node_state.status = "pending"
+                        node_state.rejection_reason = feedback
+                        node_state.completed_at = None
+                        task.node_states[node_id] = node_state
+
+                        async def approval_repair_checkpoint(state):
+                            async with self._node_state_lock:
+                                task.node_states[upstream_id] = state
+                            await self._save_task_state(definition.workflow_id, task)
+                            self._push_wf_task_update(definition.workflow_id, task)
+
+                        upstream_state = await self._execute_node(
+                            definition, upstream_node_def, upstream_state, shared_ws,
+                            parent_id=parent_id, on_node_started=on_node_started,
+                            parameter_values=task.parameter_values, node_states=task.node_states,
+                            workflow_id=definition.workflow_id, task_id=task.task_id, task_name=task.name,
+                            execution_order=ids, node_index=max(0, i - 1), needs_approval=needs_approval,
+                            on_node_checkpoint=approval_repair_checkpoint,
+                            output_repair_feedback=repair_reason,
+                            execution_target=task.execution_target,
                         )
-                        _update_rejection_retry_audit(
-                            upstream_state,
-                            previous_call_ids={
-                                str(item.get("call_id", ""))
-                                for item in upstream_state.token_usage_calls
-                            },
-                            will_retry=will_auto_retry,
+                        upstream_state.output_repair_history[-1].update(
+                            resolution=("awaiting_validation" if upstream_state.status == "completed" else "failed"),
+                            checkpoint_turn_id=upstream_state.checkpoint_turn_id,
+                            completed_at=_now_iso(),
                         )
                         task.node_states[upstream_id] = upstream_state
-                        logger.info(
-                            "reject_upstream: 上游节点 %s 进入统一失败策略",
-                            upstream_id,
-                        )
-
-                    # Validator 已完成本次检查；失败归属只写入目标上游
-                    # attempt。随后把 Validator 恢复为 pending，等待新产出。
-                    validator_attempt = record_attempt(
-                        replace(node_state, status="completed", error=""),
-                        status="completed",
-                        completed_at=node_state.completed_at or _now_iso(),
-                    )
-                    run_record.node_executions[-1] = validator_attempt
-                    node_state = deepcopy(validator_attempt)
-                    node_state.status = "pending"
-                    node_state.rejection_reason = ""
-                    node_state.completed_at = None
-                    node_state.session_id = ""
-                    node_state.error = ""
-                    node_state.summary = ""
-                    node_state.outputs = {}
-                    node_state.stdout = ""
-                    node_state.stderr = ""
-                    task.node_states[node_id] = node_state
-
-                    if upstream_state and upstream_state.status == "failed":
-                        outcome, upstream_state = (
-                            await self._apply_failed_node_policy(
-                                definition=definition,
-                                task=task,
-                                node_def=upstream_node_def,
-                                state=upstream_state,
+                        if upstream_state.status == "failed":
+                            outcome, upstream_state = await self._apply_failed_node_policy(
+                                definition=definition, task=task, node_def=upstream_node_def, state=upstream_state,
                             )
-                        )
-                        if outcome == "retry_waiting":
-                            return "retry_waiting"
-                        if outcome == "failed":
-                            return "failed"
-                        if outcome == "skipped":
+                            if outcome in {"retry_waiting", "failed"}:
+                                return outcome
                             node_state.status = "skipped"
                             node_state.is_skipped = True
                             node_state.completed_at = _now_iso()
                             task.node_states[node_id] = node_state
-                            await self._save_task_state(
-                                definition.workflow_id,
-                                task,
-                            )
-                            self._push_wf_task_update(
-                                definition.workflow_id,
-                                task,
-                            )
                             i += 1
-                            continue
-                    await self._save_task_state(definition.workflow_id, task)
-                    self._push_wf_task_update(definition.workflow_id, task)
-                    continue
-
-            if exec_state.status == "rejected":
-                if node_def.node_type == "approval" and i > 0:
-                    node_state.rejection_count += 1
-                    if node_state.rejection_count < MAX_REJECTION_COUNT:
-                        upstream_id = ids[i - 1]
-                        upstream_state = task.node_states.get(upstream_id)
-                        if upstream_state and upstream_state.session_id:
-                            sub_sid = upstream_state.session_id
-                            if sub_sid in self._session_manager.sessions:
-                                sub_session = self._session_manager.sessions[sub_sid]
-                                rejection_msg = (
-                                    f"## 审批驳回\n\n"
-                                    f"你的产出被审批人驳回了（第 {node_state.rejection_count}/{MAX_REJECTION_COUNT} 次）。\n"
-                                    f"驳回原因: {exec_state.error}\n\n"
-                                    f"请根据以上反馈重新完成任务，完成后再次调用 complete_node_task。"
-                                )
-                                await sub_session.enqueue(
-                                    content=rejection_msg, priority=1,
-                                    source=f"approval:{node_id}",
-                                    event_callback=self._session_manager._make_event_callback(sub_sid),
-                                )
-                                upstream_state.status = "running"; upstream_state.error = ""
-                                task.node_states[upstream_id] = upstream_state
-                                node_state.status = "pending"; node_state.rejection_reason = exec_state.error
-                                task.node_states[node_id] = node_state
-                                await self._save_task_state(definition.workflow_id, task)
-                                self._push_wf_task_update(definition.workflow_id, task)
-                                logger.info(f"审批驳回，回滚到上游节点 {upstream_id}")
-                                i -= 1; continue
-                        logger.warning(f"审批驳回但无法找到上游 session: {upstream_id}")
+                        await self._save_task_state(definition.workflow_id, task)
+                        self._push_wf_task_update(definition.workflow_id, task)
+                        logger.info("审批驳回，上游节点 %s 已在原会话修正", upstream_id)
+                        continue
+                    if not limit_reached:
+                        logger.warning("审批驳回但上游无法在原会话修正: %s", upstream_id or "(无)")
                 exec_state.status = "failed"
                 exec_state.error = (
-                    f"审批驳回已达到上限: {exec_state.error}".rstrip()
-                )
+                    f"审批驳回已达到上限: {feedback}" if limit_reached else f"审批驳回: {feedback}"
+                ).rstrip()
                 task.node_states[node_id] = exec_state
                 await self._save_task_state(definition.workflow_id, task)
                 self._push_wf_task_update(definition.workflow_id, task)
@@ -722,7 +690,6 @@ class WorkflowFlowMixin:
         disabled_ids: set[str],
         shared_ws: Path | None, parent_id: str,
         on_node_started: Callable, needs_approval: bool,
-        run_record: WorkflowRunRecord,
     ) -> str:
         """并行执行所有分支。
 
@@ -743,7 +710,6 @@ class WorkflowFlowMixin:
                 shared_ws=shared_ws, parent_id=parent_id,
                 on_node_started=on_node_started,
                 needs_approval=needs_approval,
-                run_record=run_record,
             )
 
         branch_tasks = [asyncio.create_task(_run_branch(b.get("nodes", []))) for b in branches]
@@ -753,21 +719,31 @@ class WorkflowFlowMixin:
         )
         outcomes: list[str] = []
 
-        for coro in asyncio.as_completed(branch_tasks):
-            try:
-                result = await coro
-                outcomes.append(result)
-                logger.debug(
-                    "[ENGINE] 分支完成: task=%s, result=%s, 已完成/总数=%d/%d",
-                    task.task_id, result,
-                    len([bt for bt in branch_tasks if bt.done()]),
-                    len(branch_tasks),
-                )
-            except asyncio.CancelledError:
-                outcomes.append("failed")
-            except Exception:
-                logger.exception("[ENGINE] 分支执行异常: task=%s", task.task_id)
-                outcomes.append("failed")
+        try:
+            for coro in asyncio.as_completed(branch_tasks):
+                try:
+                    result = await coro
+                    outcomes.append(result)
+                    logger.debug(
+                        "[ENGINE] 分支完成: task=%s, result=%s, 已完成/总数=%d/%d",
+                        task.task_id, result,
+                        len([bt for bt in branch_tasks if bt.done()]),
+                        len(branch_tasks),
+                    )
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    outcomes.append("failed")
+                except Exception:
+                    logger.exception("[ENGINE] 分支执行异常: task=%s", task.task_id)
+                    outcomes.append("failed")
+        except asyncio.CancelledError:
+            from src.core.process_groups import finish_cleanup
+            for branch_task in branch_tasks:
+                if not branch_task.done():
+                    branch_task.cancel()
+            await finish_cleanup(asyncio.gather(*branch_tasks, return_exceptions=True))
+            raise
 
         # 不因一条分支失败而取消其他分支。这样已在运行的副作用会自然收尾，
         # 成功分支形成持久 checkpoint，恢复时不会被重复执行。
@@ -828,7 +804,6 @@ class WorkflowFlowMixin:
         step: dict, disabled_ids: set[str],
         shared_ws: Path | None, parent_id: str,
         on_node_started: Callable, needs_approval: bool,
-        run_record: WorkflowRunRecord,
     ) -> str:
         """冻结分支选择并执行完整分支，支持从分支内失败点恢复。"""
 
@@ -926,7 +901,6 @@ class WorkflowFlowMixin:
             shared_ws=shared_ws, parent_id=parent_id,
             on_node_started=on_node_started,
             needs_approval=needs_approval,
-            run_record=run_record,
             stop_before_node_id=convergence or None,
         )
         gateway_state["status"] = outcome

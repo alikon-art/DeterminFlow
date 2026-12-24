@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class CompressionConfigManager:
     """
     压缩配置管理器
-
+    
     配置存储在 config/compression_config.json，包含：
     - 通用配置（compactionThreshold, enabled）
     - MicroCompact配置
@@ -27,7 +27,7 @@ class CompressionConfigManager:
     - PostCompact配置
     - Transcript配置
     """
-
+    
     _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
     _CONFIG_ROOT = Path(
         get_determinflow_env("CONFIG_DIR", str(_PROJECT_ROOT / "config"))
@@ -38,7 +38,7 @@ class CompressionConfigManager:
         self.config_path = Path(config_path or self._DEFAULT_CONFIG_PATH)
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self._config = self._load_config()
-
+    
     def _load_config(self) -> Dict[str, Any]:
         """加载配置文件，如无则创建默认配置"""
         if self.config_path.exists():
@@ -48,9 +48,9 @@ class CompressionConfigManager:
             except (json.JSONDecodeError, IOError) as e:
                 logger.error(f"加载压缩配置失败: {e}")
                 return self._create_default_config()
-
+        
         return self._create_default_config()
-
+    
     def _create_default_config(self) -> Dict[str, Any]:
         """创建默认配置"""
         config = {
@@ -89,7 +89,7 @@ class CompressionConfigManager:
         except IOError as e:
             logger.warning(f"保存默认压缩配置失败（将使用内存默认值）: {e}")
         return config
-
+    
     def save(self):
         """保存配置到 JSON 文件（原子写入）"""
         tmp_path = str(self.config_path) + ".tmp"
@@ -107,45 +107,45 @@ class CompressionConfigManager:
             except OSError:
                 pass
             raise
-
+    
     def get_config(self) -> Dict[str, Any]:
         """获取完整配置"""
         return self._config.copy()
-
+    
     def get_all_config(self) -> Dict[str, Any]:
         """获取所有配置（别名）"""
         return self.get_config()
-
+    
     def get_general_config(self) -> Dict[str, Any]:
         """获取通用配置"""
         return self._config.get("general", {})
-
+    
     def get_micro_compact_config(self) -> Dict[str, Any]:
         """获取MicroCompact配置"""
         return self._config.get("micro_compact", {})
-
+    
     def get_full_compact_config(self) -> Dict[str, Any]:
         """获取FullCompact配置"""
         return self._config.get("full_compact", {})
-
+    
     def get_reactive_compact_config(self) -> Dict[str, Any]:
         """获取ReactiveCompact配置"""
         return self._config.get("reactive_compact", {})
-
+    
     def get_post_compact_config(self) -> Dict[str, Any]:
         """获取PostCompact配置"""
         return self._config.get("post_compact", {})
-
+    
     def get_transcript_config(self) -> Dict[str, Any]:
         """获取Transcript配置"""
         return self._config.get("transcript", {})
-
+    
     def update_config(self, updates: Dict[str, Any]) -> bool:
         """更新配置
-
+        
         Args:
             updates: 要更新的配置项
-
+            
         Returns:
             是否更新成功
         """
@@ -157,7 +157,7 @@ class CompressionConfigManager:
         except Exception as e:
             logger.error(f"更新压缩配置失败: {e}")
             return False
-
+    
     def update_section(self, section_key: str, updates: Dict[str, Any]) -> bool:
         """通用配置段更新：合并 updates 到指定段并持久化。
 
@@ -179,15 +179,15 @@ class CompressionConfigManager:
             # 写入失败，回滚内存状态
             self._config[section_key] = old_section
             return False
-
+    
     def is_enabled(self) -> bool:
         """检查压缩是否启用"""
         return self._config.get("general", {}).get("enabled", True)
-
+    
     def get_compaction_threshold(self) -> float:
         """获取压缩阈值"""
         return self._config.get("general", {}).get("compactionThreshold", 0.80)
-
+    
     def reload(self):
         """重新加载配置"""
         self._config = self._load_config()

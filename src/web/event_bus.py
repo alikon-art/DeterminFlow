@@ -24,6 +24,9 @@ from typing import Any
 
 from fastapi import WebSocket
 
+from src.agent.session_follow_ups import FOLLOW_UP_EVENTS
+from src.core.conversation_feed import ConversationSequencer, REVISIONED_EVENT_TYPES
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,8 +43,9 @@ _WS_OVERFLOW_SIZE = int(_os.getenv("EVENT_OVERFLOW_SIZE", str(_WS_QUEUE_SIZE)))
 # WS 发送超时秒数（从环境变量读取，默认 30）
 _WS_SEND_TIMEOUT = float(_os.getenv("WS_SEND_TIMEOUT", "30.0"))
 
-# 这些事件决定一次生成已经结束，不能在背压时静默丢弃。
-_TERMINAL_EVENT_TYPES = {
+# 这些控制和结算事件不能在背压时静默丢弃。
+_TERMINAL_EVENT_TYPES = FOLLOW_UP_EVENTS | {
+    "input_receipt",
     "snapshot",
     "stream_end",
     "chain_end",
@@ -51,18 +55,7 @@ _TERMINAL_EVENT_TYPES = {
     "roundtable_conclusion",
     "rt_ended",
 }
-_REVISIONED_CHAT_EVENT_TYPES = {
-    "stream_start",
-    "token",
-    "reasoning_token",
-    "tool_call_delta",
-    "tool_start",
-    "tool_end",
-    "stream_end",
-    "chain_end",
-    "error",
-    "llm_usage",
-}
+_REVISIONED_CHAT_EVENT_TYPES = REVISIONED_EVENT_TYPES
 
 
 class _WsConnection:
@@ -179,14 +172,18 @@ class EventBus:
 
         # Per-session 订阅：session_id -> set of ws ids
         self._session_subscribers: dict[str, set[int]] = {}
+        # Owner-bound history Sessions use the existing private owner callback,
+        # never generic chat/events (including global compatibility observers).
+        self._private_history_sessions: set[str] = set()
 
         # Per-roundtable 订阅：roundtable_id -> set of ws ids
         self._roundtable_subscribers: dict[str, set[int]] = {}
 
         # 单进程内的会话流快照。revision 用于客户端发现漏包并重新同步；
         # 完整历史仍以 AgentSession.record 为权威来源。
-        self._session_revisions: dict[str, int] = {}
-        self._active_streams: dict[str, dict[str, Any]] = {}
+        self._sequencer = ConversationSequencer()
+        self._session_revisions: dict[str, int] = self._sequencer._session_revisions
+        self._active_streams: dict[str, dict[str, Any]] = self._sequencer._active_streams
         self._roundtable_revisions: dict[str, int] = {}
 
         # 事件日志（最近 500 条）
@@ -350,11 +347,13 @@ class EventBus:
 
     async def emit(self, channel: str, event: dict):
         """向指定通道的所有客户端广播事件（全局广播，非阻塞队列投递）。"""
+        if event.get("session_id") in self._private_history_sessions:
+            return
         if self._process_forwarder is not None:
             await self._process_forwarder(channel, {**event})
             return
         event = {**event}
-        if "timestamp" not in event:
+        if "timestamp" not in event and event.get("type") != "terminal_changed":
             event["timestamp"] = datetime.now(timezone.utc).isoformat()
 
         self._record_event(event)
@@ -373,6 +372,8 @@ class EventBus:
         带 session_id 的事件同时投递给该 session 的订阅者和全局 chat
         观察者。两组订阅使用集合合并，同一连接不会收到重复事件。
         """
+        if event.get("session_id") in self._private_history_sessions:
+            return
         if self._process_forwarder is not None:
             await self._process_forwarder("chat", {**event})
             return
@@ -417,24 +418,18 @@ class EventBus:
 
     def get_session_revision(self, session_id: str) -> int:
         """返回会话在当前进程内最后应用的流事件 revision。"""
-        return self._session_revisions.get(session_id, 0)
+        return self._sequencer.get_session_revision(session_id)
+
+    def advance_session_revision(self, session_id: str) -> int:
+        return self._sequencer.advance_session_revision(session_id)
 
     def get_active_stream(self, session_id: str) -> dict[str, Any] | None:
         """返回可直接下发给客户端的活动生成草稿。"""
-        stream = self._active_streams.get(session_id)
-        if stream is None:
-            return None
-        return {
-            "generation_id": stream["generation_id"],
-            "revision": stream["revision"],
-            "baseline_record_length": stream.get("baseline_record_length"),
-            "segments": deepcopy(stream["segments"]),
-        }
+        return self._sequencer.get_active_stream(session_id)
 
     def clear_session(self, session_id: str) -> None:
         """清除已终止或删除会话的进程内流恢复状态。"""
-        self._active_streams.pop(session_id, None)
-        self._session_revisions.pop(session_id, None)
+        self._sequencer.clear_session(session_id)
 
     def get_roundtable_revision(self, roundtable_id: str) -> int:
         """返回圆桌在当前进程内最后广播的有序事件 revision。"""
@@ -455,146 +450,24 @@ class EventBus:
 
     def _apply_chat_event(self, event: dict[str, Any]) -> None:
         """给事件分配 revision，并维护可供中途加入者恢复的活动草稿。"""
-        session_id = str(event.get("session_id") or "")
-        event_type = event.get("type", "")
-        if (
-            not session_id
-            or event_type not in _REVISIONED_CHAT_EVENT_TYPES
-            or (event_type == "error" and event.get("terminal") is False)
-        ):
-            return
-
-        revision = self._session_revisions.get(session_id, 0) + 1
-        self._session_revisions[session_id] = revision
-        event["revision"] = revision
-        if event_type == "stream_start":
-            generation_id = str(event.get("generation_id") or uuid.uuid4().hex)
-            stream = {
-                "generation_id": generation_id,
-                "revision": revision,
-                "baseline_record_length": event.get("baseline_record_length"),
-                "segments": [],
-                "tool_indices": {},
-            }
-            self._active_streams[session_id] = stream
-            event["generation_id"] = generation_id
-            return
-
-        stream = self._active_streams.get(session_id)
-        if stream is not None:
-            stream["revision"] = revision
-            event["generation_id"] = stream["generation_id"]
-            self._update_stream_segments(stream, event)
-
-        if event_type == "chain_end" or (
-            event_type == "error" and event.get("terminal") is not False
-        ):
-            self._active_streams.pop(session_id, None)
+        self._sequencer.apply(event)
 
     @staticmethod
     def _update_stream_segments(stream: dict[str, Any], event: dict[str, Any]) -> None:
-        event_type = event.get("type", "")
-        segments: list[dict[str, Any]] = stream["segments"]
-
-        if event_type in {"token", "reasoning_token"}:
-            segment_type = "text" if event_type == "token" else "reasoning"
-            content = str(event.get("content") or "")
-            if not content:
-                return
-            if segments and segments[-1].get("type") == segment_type:
-                segments[-1]["content"] += content
-            else:
-                segments.append({"type": segment_type, "content": content})
-            return
-
-        tool_indices: dict[int, int] = stream["tool_indices"]
-        if event_type == "tool_call_delta":
-            index = int(event.get("index", 0))
-            segment_index = tool_indices.get(index)
-            if segment_index is not None:
-                previous_tool = segments[segment_index]["tool"]
-                incoming_id = event.get("id")
-                is_new_tool = previous_tool.get("status") != "building" or (
-                    incoming_id
-                    and previous_tool.get("id")
-                    and incoming_id != previous_tool["id"]
-                )
-                if is_new_tool:
-                    segment_index = None
-            if segment_index is None:
-                tool_id = str(event.get("id") or f"delta_{index}")
-                segments.append({
-                    "type": "tool",
-                    "tool": {
-                        "id": event.get("id"),
-                        "run_id": tool_id,
-                        "index": index,
-                        "name": str(event.get("name") or ""),
-                        "args": str(event.get("args_delta") or ""),
-                        "status": "building",
-                    },
-                })
-                tool_indices[index] = len(segments) - 1
-                return
-
-            tool = segments[segment_index]["tool"]
-            if event.get("id"):
-                tool["id"] = event["id"]
-                tool["run_id"] = event["id"]
-            if event.get("name"):
-                tool["name"] = event["name"]
-            tool["args"] += str(event.get("args_delta") or "")
-            return
-
-        if event_type == "tool_start":
-            index = int(event.get("index", -1))
-            segment_index = tool_indices.get(index)
-            args = event.get("args", {})
-            args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-            tool = {
-                "run_id": str(event.get("run_id") or f"tool_{index}"),
-                "index": index,
-                "name": str(event.get("name") or ""),
-                "args": args_text,
-                "status": "running",
-            }
-            if segment_index is None:
-                segments.append({"type": "tool", "tool": tool})
-                tool_indices[index] = len(segments) - 1
-            else:
-                existing_id = segments[segment_index]["tool"].get("id")
-                if existing_id:
-                    tool["id"] = existing_id
-                segments[segment_index] = {"type": "tool", "tool": tool}
-            return
-
-        if event_type == "tool_end":
-            run_id = str(event.get("run_id") or "")
-            for segment in reversed(segments):
-                if segment.get("type") != "tool":
-                    continue
-                tool = segment["tool"]
-                if tool.get("run_id") == run_id:
-                    tool["result"] = str(event.get("result") or "")
-                    raw_status = str(event.get("status") or "completed").lower()
-                    tool["status"] = (
-                        "failed"
-                        if raw_status in {"error", "failed", "failure"}
-                        else "cancelled"
-                        if raw_status in {"cancelled", "canceled", "aborted"}
-                        else "completed"
-                    )
-                    break
+        ConversationSequencer._update_stream_segments(stream, event)
 
     async def emit_event(self, event: dict):
         """快捷方法：广播到 events 通道（全局广播）"""
         await self.emit("events", event)
 
+    def protect_history_session(self, session_id: str) -> None:
+        self._private_history_sessions.add(session_id)
+
     def _enqueue_to_connections(
         self, ws_ids: set[int], message: str, event_type: str
     ):
         """将消息投递到指定 WS 连接的队列（非阻塞，永不 await）。
-
+        
         这是消除 asyncio.gather 死锁的核心：只做 put_nowait，
         不做任何 await/send/gather。队列满时丢弃低优先级事件。
         """

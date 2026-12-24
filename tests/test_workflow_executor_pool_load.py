@@ -99,7 +99,9 @@ def test_process_sample_sets_pss_null_off_linux():
         assert sample["pss_kb"] is None
 
 
-def test_overlapping_executions_ignore_sequential_restart():
+def test_overlapping_executions_ignore_sequential_restart(monkeypatch):
+    # PID 11 represents the terminated executor, regardless of container PIDs.
+    monkeypatch.setattr(_harness, "process_alive", lambda pid: pid != 11)
     events = [
         {"event": "start", "task_id": "t1", "pid": 11, "ts": 1.0},
         {"event": "complete", "task_id": "t1", "pid": 11, "ts": 1.5},
@@ -169,7 +171,10 @@ def test_benchmark_cli_help_and_invalid_args_json():
         assert report["pss_available"] is False
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Load harness scripts use POSIX fcntl")
+# Runs the real multi-Executor load harness and validates the generated
+# report.
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix socket and process-group scenario")
 def test_load_report_two_members_four_tasks(tmp_path, monkeypatch):
     result = asyncio.run(run_load_scenario(
         tmp_path=tmp_path,
@@ -199,7 +204,9 @@ def test_load_report_two_members_four_tasks(tmp_path, monkeypatch):
         )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Load harness scripts use POSIX fcntl")
+# Runs the real load harness through SIGKILL and generation recovery.
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix SIGKILL and process-group scenario")
 def test_fault_sigkill_keeps_identity_and_rejects_double_execution(
     tmp_path, monkeypatch,
 ):

@@ -5,142 +5,193 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from src.core.tool_envelope import tool_failure_content
+
 if TYPE_CHECKING:
     from .manager import SkillManager
+    from .models import Skill
 
 logger = logging.getLogger(__name__)
+
+# get_skills failures use the result envelope; successful reads stay plain text (docs/tool-results.md).
+_SKILLS_ACCESS_DENIED = tool_failure_content(
+    "permission_denied", "skills_access_denied", "当前会话无法读取技能。", "stop")
+_SKILLS_READ_FAILED = tool_failure_content("internal", "skills_read_failed", "读取技能失败。", "stop")
+
+
+def _caller_skill_scope() -> tuple[str, bool, list[str] | None] | None:
+    """从服务端 session context 解析调用方可见范围。
+
+    身份与可见组只来自会话上下文和 AgentDefinition，不接受模型参数。
+    include_skills 是 prompt 注入开关，这里不读取。
+    """
+    from src.agent.definition import get_agent_definition
+    from src.session.context import get_calling_agent_identity
+
+    identity = get_calling_agent_identity()
+    if identity is None:
+        return None
+    agent_type, runtime_scope = identity
+    agent_def = get_agent_definition(agent_type)
+    if agent_def is None:
+        return None
+    return agent_type, runtime_scope == "workflow", agent_def.visible_skill_group_ids
+
+
+def _skill_not_found_message(skill_id: str) -> str:
+    return tool_failure_content(
+        "not_found", "skill_not_found",
+        f"未找到技能 '{skill_id[:80]}'，不带参数调用 get_skills 可查看可用技能。", "fix_arguments",
+    )
+
+
+def _resource_not_found_message(skill_manager: "SkillManager", skill_id: str, resource_path: str) -> str:
+    resources = skill_manager.list_skill_resource_paths(skill_id)[:20]
+    return tool_failure_content(
+        "not_found", "skill_resource_not_found",
+        f"技能 '{skill_id[:80]}' 中没有资源文件 '{resource_path[:80]}'。", "fix_arguments",
+        state={"resources": resources} if resources else None,
+    )
+
+
+def _format_skill_listing(skill_manager: "SkillManager", skills: list["Skill"]) -> str:
+    if not skills:
+        return "当前没有可用的 skills。"
+
+    parts = ["# Available Skills\n"]
+    parts.append(f"你有 {len(skills)} 个可用的 skills：\n")
+
+    for skill in skills:
+        parts.append(f"## {skill.name}")
+        parts.append(f"**ID**: `{skill.id}`")
+        parts.append(f"**分类**: {skill_manager._category_value(skill)}")
+        if skill.agent_types:
+            parts.append(f"**适用**: {', '.join(skill.agent_types)}")
+        else:
+            parts.append("**适用**: 所有 agent 类型")
+        parts.append(f"**描述**: {skill.description}")
+        parts.append(f"**优先级**: {skill.priority}")
+        if skill_manager.config_manager:
+            group_ids = skill_manager.config_manager.get_skill_group_ids(skill.id)
+            if group_ids:
+                group_labels = []
+                for gid in group_ids:
+                    group = skill_manager.config_manager.get_group(gid)
+                    group_labels.append(group["name"] if group else gid)
+                parts.append(f"**分组**: {', '.join(group_labels)}")
+        parts.append("")
+
+    parts.append("---\n")
+    parts.append("**提示**：")
+    parts.append('- 使用 get_skills(skill_id="skill-id") 获取完整指令')
+    parts.append("- 每个 skill 包含详细的步骤、示例和最佳实践")
+    parts.append("- 根据任务需要选择合适的 skills 参考")
+    return "\n".join(parts)
+
+
+def _format_skill_content(skill_manager: "SkillManager", skill: "Skill") -> str:
+    skill_dir = Path(skill.metadata.get("skill_dir", ""))
+    resources = skill_manager.list_skill_resource_paths(skill.id)
+
+    parts = [f'<skill_content name="{skill.id}">']
+    parts.append(skill.content)
+    parts.append("")
+    parts.append(f"Skill directory: {skill_dir}")
+    parts.append("Relative paths in this skill are relative to the skill directory.")
+
+    if resources:
+        parts.append("")
+        parts.append("<skill_resources>")
+        for res in resources:
+            parts.append(f"  <file>{res}</file>")
+        parts.append("</skill_resources>")
+
+    parts.append("</skill_content>")
+    return "\n".join(parts)
 
 
 def create_get_skills_tool(skill_manager: "SkillManager"):
     """
     创建 get_skills 工具
-
+    
     这个工具允许 agent 访问 skills 系统：
-    1. 无参数：列出所有可用 skills
+    1. 无参数：列出当前调用方可见的 skills
     2. skill_id：获取 skill 的完整内容和资源列表
     3. skill_id + resource_path：获取捆绑资源的内容
+
+    可见范围与 prompt 注入相同，来自服务端 session 中的 agent_type 与
+    runtime_scope，以及 AgentDefinition.visible_skill_group_ids。
     """
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel, Field
-
+    
     class GetSkillsInput(BaseModel):
         skill_id: str | None = Field(
             default=None,
-            description="Skill ID。不提供则列出所有可用 skills；提供则获取该 skill 的完整内容"
+            description="Skill ID。不提供则列出当前可见 skills；提供则获取该 skill 的完整内容"
         )
         resource_path: str | None = Field(
             default=None,
             description="资源文件路径（相对于 skill 目录），如 'scripts/extract.py'。需要同时提供 skill_id"
         )
-
+    
     def get_skills(skill_id: str | None = None, resource_path: str | None = None) -> str:
         """
-        访问 skills 系统。
-
+        访问当前调用方可见的 skills。
+        
         用法：
-        1. get_skills() - 列出所有可用 skills
+        1. get_skills() - 列出当前可见 skills
         2. get_skills(skill_id="python-best-practices") - 获取 skill 完整内容
         3. get_skills(skill_id="my-skill", resource_path="scripts/process.py") - 获取资源文件
-
+        
         Args:
             skill_id: Skill ID（可选）
             resource_path: 资源文件路径（可选，需要 skill_id）
-
+        
         Returns:
             Skills 信息或资源内容
         """
         try:
-            # 模式 1: 列出所有可用 skills
+            scope = _caller_skill_scope()
+            if scope is None:
+                return _SKILLS_ACCESS_DENIED
+            agent_type, workflow_context, visible_skill_group_ids = scope
+
             if skill_id is None:
-                skills = skill_manager.list_all(enabled_only=True)
-                if not skills:
-                    return "当前没有可用的 skills。"
+                skills = skill_manager.list_by_agent_type(
+                    agent_type,
+                    enabled_only=True,
+                    workflow_context=workflow_context,
+                    visible_skill_group_ids=visible_skill_group_ids,
+                )
+                return _format_skill_listing(skill_manager, skills)
 
-                parts = ["# Available Skills\n"]
-                parts.append(f"你有 {len(skills)} 个可用的 skills：\n")
+            skill = skill_manager.get_visible_skill(
+                skill_id,
+                agent_type,
+                workflow_context=workflow_context,
+                visible_skill_group_ids=visible_skill_group_ids,
+            )
+            if skill is None:
+                return _skill_not_found_message(skill_id)
 
-                for skill in skills:
-                    parts.append(f"## {skill.name}")
-                    parts.append(f"**ID**: `{skill.id}`")
-                    parts.append(f"**分类**: {skill.category.value}")
-                    if skill.agent_types:
-                        parts.append(f"**适用**: {', '.join(skill.agent_types)}")
-                    else:
-                        parts.append(f"**适用**: 所有 agent 类型")
-                    parts.append(f"**描述**: {skill.description}")
-                    parts.append(f"**优先级**: {skill.priority}")
-                    # 展示所属分组
-                    if skill_manager.config_manager:
-                        group_ids = skill_manager.config_manager.get_skill_group_ids(skill.id)
-                        if group_ids:
-                            group_labels = []
-                            for gid in group_ids:
-                                g = skill_manager.config_manager.get_group(gid)
-                                group_labels.append(g["name"] if g else gid)
-                            parts.append(f"**分组**: {', '.join(group_labels)}")
-                    parts.append("")
-
-                parts.append("---\n")
-                parts.append("💡 **提示**：")
-                parts.append("- 使用 get_skills(skill_id=\"skill-id\") 获取完整指令")
-                parts.append("- 每个 skill 包含详细的步骤、示例和最佳实践")
-                parts.append("- 根据任务需要选择合适的 skills 参考")
-
-                return "\n".join(parts)
-
-            # 模式 2 & 3: 获取 skill 详情或资源
-            skill = skill_manager.get_skill(skill_id)
-            if not skill:
-                return f"错误：未找到 skill '{skill_id}'。使用 get_skills() 查看所有可用 skills。"
-
-            # 模式 3: 获取资源文件
             if resource_path:
-                content = skill_manager.get_skill_file(skill_id, resource_path)
+                content = skill_manager.get_skill_file(skill.id, resource_path)
                 if content is None:
-                    return f"错误：未找到资源文件 '{resource_path}'。"
+                    return _resource_not_found_message(skill_manager, skill.id, resource_path)
                 return content
 
-            # 模式 2: 获取 skill 完整内容
-            skill_dir = Path(skill.metadata.get("skill_dir", ""))
-
-            # 收集资源文件列表
-            resources = []
-            if skill_dir.exists():
-                for subdir in ["scripts", "references", "assets"]:
-                    subdir_path = skill_dir / subdir
-                    if subdir_path.exists() and subdir_path.is_dir():
-                        for file in subdir_path.rglob("*"):
-                            if file.is_file():
-                                rel_path = file.relative_to(skill_dir)
-                                resources.append(str(rel_path))
-
-            # 构建结构化返回
-            parts = [f'<skill_content name="{skill.id}">']
-            parts.append(skill.content)
-            parts.append("")
-            parts.append(f"Skill directory: {skill_dir}")
-            parts.append("Relative paths in this skill are relative to the skill directory.")
-
-            if resources:
-                parts.append("")
-                parts.append("<skill_resources>")
-                for res in resources:
-                    parts.append(f"  <file>{res}</file>")
-                parts.append("</skill_resources>")
-
-            parts.append("</skill_content>")
-
-            return "\n".join(parts)
+            return _format_skill_content(skill_manager, skill)
 
         except Exception as e:
             logger.error(f"get_skills 工具执行失败: {e}", exc_info=True)
-            return f"错误：{str(e)}"
-
+            return _SKILLS_READ_FAILED
+    
     return StructuredTool(
         name="get_skills",
         description=(
             "访问 skills 系统获取知识和最佳实践。"
-            "不带参数时列出所有可用 skills；"
+            "不带参数时列出当前可见 skills；"
             "提供 skill_id 获取完整指令；"
             "提供 skill_id 和 resource_path 获取捆绑资源。"
         ),

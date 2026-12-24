@@ -160,3 +160,30 @@ def test_absolute_override_rejects_symlink_escape_from_data_dir(
 
     assert resolved == default_root / "symlink-escape"
     assert not (outside / "batches").exists()
+
+
+from langchain_core.messages import ToolMessage
+
+from src.core.tool_outcome import tool_result_status
+
+
+# Structured errors, ToolMessage errors and legacy rejection signals fail.
+# Explicit cancellation and declined tasks stay distinct from completed
+# actions, gateway observation wrappers and queries returning failed tasks.
+@pytest.mark.parametrize("output,expected", [
+    (ToolMessage(content="unstructured failure", status="error", tool_call_id="t"), "failed"),
+    # Pre-envelope user decisions and the gateway observation wrapper are no longer recognized.
+    ({"ok": False, "error": {"code": "rejected_by_user"}}, "failed"),
+    ({"kind": "observation", "output": {"ok": False, "error": {"code": "revision_requested"}}}, "completed"),
+    ({"ok": False, "error": {"code": "workspace_forbidden"}}, "failed"),
+    ({"ok": True, "status": "declined"}, "cancelled"),
+    ({"ok": True, "status": "done", "data": {}}, "completed"),
+    ({"ok": False, "error": {"code": "cancelled", "reason": "interrupted"}}, "cancelled"),
+    ({"ok": False, "error": {"code": "not_found", "reason": "chapter_not_found"}}, "failed"),
+    (ToolMessage(content='{"error":{"code":"workspace_forbidden"}}', tool_call_id="t"), "failed"),
+    ({"ok": True, "kind": "observation", "output": {"ok": False}}, "completed"),
+    ({"ok": True, "output": {"status": "failed", "error": "task failed"}}, "completed"),
+    ({"tasks": [{"status": "failed"}]}, "completed"),
+])
+def test_tool_outcome_does_not_confuse_query_with_task_state(output, expected):
+    assert tool_result_status(output) == expected

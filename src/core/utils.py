@@ -46,21 +46,6 @@ def message_content_reasoning(content: Any) -> str:
     return "".join(parts)
 
 
-def estimate_tokens(text: str) -> int:
-    """
-    快速估算文本的 token 数量（不引入额外 tokenizer 依赖）。
-
-    规则：
-    - 中文字符（Unicode CJK）：每 1.5 字约 1 token
-    - 其他字符：每 4 个字符约 1 token
-    """
-    if not text:
-        return 0
-    chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-    other_chars = len(text) - chinese_chars
-    return int(chinese_chars / 1.5 + other_chars / 4) + 1
-
-
 def _sanitize_tool_pairs(messages: list[BaseMessage]) -> list[BaseMessage]:
     """
     清理消息列表中不完整的 tool_calls / tool 消息配对。
@@ -230,7 +215,11 @@ def is_visible_to_frontend(msg: dict) -> bool:
     return True
 
 
-def trim_langchain_messages(messages: list[BaseMessage], max_tokens: int) -> list[BaseMessage]:
+def trim_langchain_messages(
+    messages: list[BaseMessage],
+    max_tokens: int,
+    model: str | None = None,
+) -> list[BaseMessage]:
     """
     当消息过长时，截断早期消息（保留 system 消息和最近的对话）。
     截断后会修复不完整的 tool_calls/tool 消息配对，避免 API 400 错误。
@@ -238,6 +227,7 @@ def trim_langchain_messages(messages: list[BaseMessage], max_tokens: int) -> lis
     Args:
         messages: LangChain 消息列表
         max_tokens: 最大 token 数
+        model: "provider_id:model_name"，决定中位校准系数；为空时用默认模型
 
     Returns:
         截断后的消息列表
@@ -245,7 +235,14 @@ def trim_langchain_messages(messages: list[BaseMessage], max_tokens: int) -> lis
     if not messages:
         return messages
 
-    total = sum(estimate_tokens(str(m.content or "")) for m in messages)
+    from src.core.token_count import apply_coefficient, coefficient_for, count_message
+
+    coefficient = coefficient_for(model)
+
+    def tokens(msg: BaseMessage) -> int:
+        return apply_coefficient(count_message(msg), coefficient)
+
+    total = sum(tokens(m) for m in messages)
     if total <= max_tokens:
         return _sanitize_tool_pairs(list(messages))
 
@@ -272,11 +269,11 @@ def trim_langchain_messages(messages: list[BaseMessage], max_tokens: int) -> lis
     ]
 
     kept = []
-    current_tokens = sum(estimate_tokens(str(m.content or "")) for m in system_msgs)
+    current_tokens = sum(tokens(m) for m in system_msgs)
     if checkpoint is not None:
-        current_tokens += estimate_tokens(str(checkpoint.content or ""))
+        current_tokens += tokens(checkpoint)
     for msg in reversed(non_system):
-        msg_tokens = estimate_tokens(str(msg.content or ""))
+        msg_tokens = tokens(msg)
         if current_tokens + msg_tokens > max_tokens:
             break
         kept.append(msg)

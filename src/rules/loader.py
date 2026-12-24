@@ -23,7 +23,7 @@ class RuleResourceConflictError(ValueError):
 class RuleLoader:
     """
     Rule 加载器
-
+    
     从文件系统加载 rules，每个 rule 是一个文件夹，包含 RULE.md 文件。
     RULE.md 格式：YAML frontmatter + Markdown 内容
     """
@@ -50,7 +50,7 @@ class RuleLoader:
     def load_all(self, *, include_inactive: bool = False) -> list[Rule]:
         """
         加载所有 rules
-
+        
         Returns:
             Rule 对象列表
         """
@@ -99,7 +99,7 @@ class RuleLoader:
                     )
                 claimed[rule.id] = (root.owner, rule_dir.resolve())
                 rules.append(rule)
-
+        
         logger.info(f"成功加载 {len(rules)} 个 rules")
         return rules
 
@@ -110,10 +110,10 @@ class RuleLoader:
     def load_rule(self, rule_id: str) -> Rule | None:
         """
         加载单个 rule
-
+        
         Args:
             rule_id: rule ID（文件夹名）
-
+        
         Returns:
             Rule 对象，如果加载失败则返回 None
         """
@@ -131,39 +131,39 @@ class RuleLoader:
         """Load one Rule directory while preserving its owning resource."""
         rule_id = rule_dir.name
         rule_file = rule_dir / "RULE.md"
-
+        
         if not rule_file.exists():
             logger.error(f"Rule 文件不存在: {rule_file}")
             return None
-
+        
         try:
             with open(rule_file, 'r', encoding='utf-8') as f:
                 content = f.read()
-
+            
             # 解析 YAML frontmatter
             frontmatter, body = RuleLoader._parse_frontmatter(content)
-
+            
             # 验证必需字段
             if "name" not in frontmatter:
                 logger.error(f"Rule {rule_id} 缺少 name 字段")
                 return None
-
+            
             # 提取字段
             name = frontmatter["name"]
             description = frontmatter.get("description", "")
             summary = frontmatter.get("summary", "")
-
+            
             # 解析 metadata（仅保留 version, author）
             # 使用副本避免修改调用方传入的 frontmatter 原始数据
             metadata = dict(frontmatter.get("metadata", {}))
             version = metadata.get("version", "1.0")
             author = metadata.get("author", "")
-
+            
             # 保存 rule 目录路径
             metadata["rule_dir"] = str(rule_dir.resolve())
             metadata["resource_owner"] = owner
             metadata["resource_read_only"] = read_only
-
+            
             rule = Rule(
                 id=rule_id,
                 name=name,
@@ -174,10 +174,10 @@ class RuleLoader:
                 author=author,
                 metadata=metadata,
             )
-
+            
             logger.debug(f"成功加载 rule: {rule_id}")
             return rule
-
+            
         except Exception as e:
             if strict:
                 raise ValueError(
@@ -200,36 +200,36 @@ class RuleLoader:
         # 匹配 YAML frontmatter: ---\n...\n---
         pattern = r'^---\s*\n(.*?)\n---\s*\n(.*)$'
         match = re.match(pattern, content, re.DOTALL)
-
+        
         if not match:
             # 没有 frontmatter，整个内容作为 body
             return {}, content
-
+        
         yaml_str = match.group(1)
         body = match.group(2)
-
+        
         try:
             frontmatter = yaml.safe_load(yaml_str) or {}
         except yaml.YAMLError as e:
             logger.error(f"解析 YAML frontmatter 失败: {e}")
             frontmatter = {}
-
+        
         return frontmatter, body
 
     def save_rule(self, rule: Rule) -> bool:
         """
         保存 rule 到文件系统
-
+        
         Args:
             rule: Rule 对象
-
+        
         Returns:
             True 如果保存成功
         """
         rule_dir = self.rules_dir / rule.id
         rule_dir.mkdir(parents=True, exist_ok=True)
         rule_file = rule_dir / "RULE.md"
-
+        
         try:
             # 构建 frontmatter
             frontmatter = {
@@ -242,11 +242,11 @@ class RuleLoader:
             }
             if rule.summary:
                 frontmatter["summary"] = rule.summary
-
+            
             # 构建完整内容
             yaml_str = yaml.dump(frontmatter, allow_unicode=True, sort_keys=False)
             content = f"---\n{yaml_str}---\n\n{rule.content}"
-
+            
             tmp_file = str(rule_file) + ".tmp"
             with open(tmp_file, 'w', encoding='utf-8') as f:
                 f.write(content)
@@ -254,10 +254,10 @@ class RuleLoader:
 
             # 更新 rule 对象的元数据（目录路径）
             rule.metadata["rule_dir"] = str(rule_dir)
-
+            
             logger.info(f"成功保存 rule: {rule.id}")
             return True
-
+            
         except Exception as e:
             logger.error(f"保存 rule {rule.id} 失败: {e}")
             # 清理残留临时文件
@@ -270,19 +270,19 @@ class RuleLoader:
     def delete_rule(self, rule_id: str) -> bool:
         """
         删除 rule
-
+        
         Args:
             rule_id: rule ID
-
+        
         Returns:
             True 如果删除成功
         """
         rule_dir = self.rules_dir / rule_id
-
+        
         if not rule_dir.exists():
             logger.warning(f"Rule 目录不存在: {rule_dir}")
             return False
-
+        
         try:
             shutil.rmtree(rule_dir)
             logger.info(f"成功删除 rule: {rule_id}")

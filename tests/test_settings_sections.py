@@ -31,7 +31,6 @@ def _app(management=None) -> FastAPI:
     application.state.extension_manager = SimpleNamespace(
         plugin_management=management,
     )
-    application.state.memory_runtime = None
     return application
 
 
@@ -84,22 +83,22 @@ def test_plugin_without_schema_does_not_register_a_section() -> None:
 
 def test_disabled_plugin_section_is_listed_and_does_not_collide_with_core() -> None:
     manifest = ExtensionManifest(
-        extension_id="demo-memory",
-        name="Demo Memory",
+        extension_id="demo-storage",
+        name="Demo Storage",
         version="1.0.0",
         settings_schema="settings.schema.json",
-        settings_section_id="memory",
+        settings_section_id="storage",
         settings_order=90,
     )
     sections = list_settings_sections(
-        [plugin_settings_section("demo-memory", manifest)]
+        [plugin_settings_section("demo-storage", manifest)]
     )
     ids = [item["id"] for item in sections]
-    assert "memory" in ids
-    assert "plugin:demo-memory:memory" in ids
+    assert "storage" in ids
+    assert "plugin:demo-storage:storage" in ids
     plugin = next(item for item in sections if item["kind"] == "plugin")
-    assert plugin["id"] != "memory"
-    assert plugin["plugin_id"] == "demo-memory"
+    assert plugin["id"] != "storage"
+    assert plugin["plugin_id"] == "demo-storage"
 
 
 def test_settings_sections_http_includes_installed_plugin_descriptors() -> None:
@@ -131,3 +130,54 @@ def test_settings_sections_http_includes_installed_plugin_descriptors() -> None:
     assert [item["id"] for item in payload["sections"] if item["kind"] == "core"] == (
         list(CORE_SECTION_IDS)
     )
+
+
+# --- Merged from test_branding.py ---
+from pathlib import Path
+import tomllib
+from xml.etree import ElementTree
+
+from src.environment import determinflow_env_is_set, get_determinflow_env
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_current_environment_name_has_priority(monkeypatch) -> None:
+    monkeypatch.setenv("AI_COMPANY_DATA_DIR", "/legacy-data")
+    monkeypatch.setenv("DETERMINFLOW_DATA_DIR", "/current-data")
+
+    assert get_determinflow_env("DATA_DIR") == "/current-data"
+    assert determinflow_env_is_set("DATA_DIR") is True
+
+
+def test_legacy_environment_name_remains_supported(monkeypatch) -> None:
+    monkeypatch.delenv("DETERMINFLOW_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("AI_COMPANY_CONFIG_DIR", "/legacy-config")
+
+    assert get_determinflow_env("CONFIG_DIR") == "/legacy-config"
+    assert determinflow_env_is_set("CONFIG_DIR") is True
+
+
+def test_public_api_and_package_publish_the_brand_identity() -> None:
+    from src.web_server import app
+
+    assert app.title == "DeterminFlow"
+    with (REPO_ROOT / "pyproject.toml").open("rb") as package:
+        assert tomllib.load(package)["project"]["name"] == "determinflow"
+
+
+def test_brand_catalog_contains_valid_svg_variants() -> None:
+    brand_root = REPO_ROOT / "web/public/brand"
+    expected_assets = {
+        "determinflow-lockup.svg",
+        "determinflow-lockup-dark.svg",
+        "determinflow-mark.svg",
+        "determinflow-mark-dark.svg",
+    }
+    assert {path.name for path in brand_root.glob("*.svg")} == expected_assets
+    for name in expected_assets:
+        assert ElementTree.parse(brand_root / name).getroot().tag == "{http://www.w3.org/2000/svg}svg"
+    assert not (REPO_ROOT / "docs/assets/brand").exists()
+    assert not (REPO_ROOT / "web/public/vite.svg").exists()
+    assert not (REPO_ROOT / "web/src/assets/react.svg").exists()

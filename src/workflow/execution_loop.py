@@ -13,7 +13,6 @@ from .condition_parser import evaluate_condition
 from .definition import (
     NodeExecutionState,
     WorkflowDef,
-    WorkflowRunRecord,
     WorkflowTask,
     _try_parse_json,
     parse_loop_expression,
@@ -22,7 +21,10 @@ from .definition import (
 
 logger = logging.getLogger(f"{__package__}.engine")
 
-MAX_LOOP_ITERATIONS = 100
+# 条件循环防死循环
+MAX_CONDITION_LOOP_ITERATIONS = 100
+# 集合循环的项数由数据决定，超出上限整体拒绝、不截断
+MAX_COLLECTION_LOOP_ITERATIONS = 1000
 
 
 class WorkflowLoopMixin:
@@ -41,14 +43,13 @@ class WorkflowLoopMixin:
         step: dict, disabled_ids: set[str],
         shared_ws: Path | None, parent_id: str,
         on_node_started: Callable, needs_approval: bool,
-        run_record: WorkflowRunRecord,
     ) -> str:
         """执行循环：重复运行 loop_body_nodes，每次迭代后评估条件网关节点的继续分支。
 
         Returns:
             "completed" | "failed"
         """
-        MAX_ITERATIONS = MAX_LOOP_ITERATIONS
+        MAX_ITERATIONS = MAX_CONDITION_LOOP_ITERATIONS
         loop_body_nodes = step.get("loop_body_nodes", [])
         continue_branch = step.get("continue_branch", {})
         exit_branch = step.get("exit_branch", {})
@@ -97,7 +98,6 @@ class WorkflowLoopMixin:
                 shared_ws=shared_ws, parent_id=parent_id,
                 on_node_started=on_node_started,
                 needs_approval=needs_approval,
-                run_record=run_record,
             )
             if seq_result in {"failed", "retry_waiting"}:
                 cursor["phase"] = seq_result
@@ -184,7 +184,6 @@ class WorkflowLoopMixin:
                         shared_ws=shared_ws, parent_id=parent_id,
                         on_node_started=on_node_started,
                         needs_approval=needs_approval,
-                        run_record=run_record,
                     )
         return "completed"
 
@@ -225,6 +224,8 @@ class WorkflowLoopMixin:
         node_state.rejection_history = []
         node_state.output_repair_count = 0
         node_state.output_repair_history = []
+        node_state.output_retry_context = {}
+        node_state.moderation_recovery = {}
 
     async def _reset_node_for_loop_iteration(
         self,
@@ -239,10 +240,13 @@ class WorkflowLoopMixin:
         node_state.summary = ""
         node_state.error = ""
         node_state.session_id = ""
+        node_state.checkpoint_turn_id = None
         node_state.outputs = {}
         node_state.stdout = ""
         node_state.stderr = ""
-        node_state.child_states = {}
+        if node_state.child_states:
+            node_state.archived_child_usage = node_state.snapshot_child_usage()
+            node_state.child_states = {}
         node_state.is_skipped = False
         node_state.automatic_retry_count = 0
         node_state.next_retry_at = None
@@ -264,7 +268,16 @@ class WorkflowLoopMixin:
         reached disk.
         """
         session_id = node_state.session_id
-        if not session_id or session_id == self._session_manager.main_session_id:
+        if not session_id:
+            return
+
+        from src.agent.session import _persistence_manager
+
+        previous_session = self._session_manager.sessions.get(session_id) or _persistence_manager._sessions.get(session_id)
+        if previous_session is not None and (
+            previous_session.session_type != "sub"
+            or (previous_session.node_id and previous_session.node_id != node_state.node_id)
+        ):
             return
 
         sub_tasks = getattr(self._session_manager, "_sub_tasks", {})
@@ -284,27 +297,24 @@ class WorkflowLoopMixin:
                     exc_info=True,
                 )
 
-        from src.agent.session import _persistence_manager
-
-        session = self._session_manager.sessions.get(session_id)
-        if session is None:
-            session = _persistence_manager._sessions.get(session_id)
+        detach = getattr(self._session_manager, "detach_saved_runtime_session", None)
+        session = self._session_manager.sessions.get(session_id) or _persistence_manager._sessions.get(session_id)
+        if session is not None and session is not previous_session:
+            return
         if session is not None:
             # loop session 自带一个永久 inbox consumer；旧迭代退出后必须先停止，
             # 否则即使 registry 已移除，Task 仍会长期持有整个 AgentSession。
             await session.stop_consumer()
             # 最终保存是注销前的事务边界：失败时保留 dirty 与两套 registry，
             # 让下一次 cleanup 或全局 persistence manager 可以安全重试。
-            await session.async_save(force=True, strict=True)
+            from src.agent.session_final_save import final_runtime_save
+            await final_runtime_save(session, detach=(
+                (lambda: detach(session_id, expected_session=session)) if callable(detach) else None
+            ))
+        elif callable(detach) and not detach(session_id):
+            raise RuntimeError(f"Session detach refused: {session_id}")
 
-        detach = getattr(
-            self._session_manager,
-            "detach_saved_runtime_session",
-            None,
-        )
-        if callable(detach):
-            detach(session_id)
-        else:
+        if not callable(detach):
             self._session_manager.sessions.pop(session_id, None)
             sub_tasks.pop(session_id, None)
             _persistence_manager.unregister(session_id)
@@ -321,7 +331,6 @@ class WorkflowLoopMixin:
         step: dict, disabled_ids: set[str],
         shared_ws: Path | None, parent_id: str,
         on_node_started: Callable, needs_approval: bool,
-        run_record: WorkflowRunRecord,
     ) -> str:
         """执行循环网关：从 continue 出边的条件表达式解析循环语义。
 
@@ -425,11 +434,11 @@ class WorkflowLoopMixin:
             logger.error(f"循环网关：未知模式 {mode}")
             return "failed"
 
-        if len(items) > MAX_LOOP_ITERATIONS:
+        if len(items) > MAX_COLLECTION_LOOP_ITERATIONS:
             logger.error(
                 "循环网关：迭代数 %s 超过上限 %s，拒绝不完整执行",
                 len(items),
-                MAX_LOOP_ITERATIONS,
+                MAX_COLLECTION_LOOP_ITERATIONS,
             )
             return "failed"
 
@@ -480,12 +489,14 @@ class WorkflowLoopMixin:
 
                 # active_index 存在表示从当前失败迭代恢复，此时仅重试被
                 # Manager 激活的节点；新迭代才清理上一轮瞬态。
-                if cursor.get("active_index") != idx:
+                resuming_iteration = cursor.get("active_index") == idx
+                if not resuming_iteration:
                     for nid in loop_body_nodes:
                         state = task.node_states.setdefault(
                             nid, NodeExecutionState(node_id=nid),
                         )
                         await self._reset_node_for_loop_iteration(state, idx)
+                    cursor["condition_choices"] = {}
 
                 cursor.update({
                     "active_index": idx,
@@ -511,7 +522,10 @@ class WorkflowLoopMixin:
                     parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
+                    loop_gateway_id=gateway_id,
+                    start_node_id=continue_target,
+                    condition_choices=cursor.setdefault("condition_choices", {}),
+                    resuming_iteration=resuming_iteration,
                 )
                 if body_result in {"failed", "retry_waiting"}:
                     cursor["phase"] = body_result
@@ -533,6 +547,7 @@ class WorkflowLoopMixin:
                     "next_index": idx + 1,
                     "phase": "ready",
                 })
+                cursor.pop("condition_choices", None)
                 loop_states[gateway_id] = cursor
 
                 await self._save_task_state(definition.workflow_id, task)
@@ -553,7 +568,6 @@ class WorkflowLoopMixin:
                     shared_ws=shared_ws, parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
                 )
         return "completed"
 
@@ -562,7 +576,8 @@ class WorkflowLoopMixin:
         body_nodes: list[str], disabled_ids: set[str],
         shared_ws: Path | None, parent_id: str,
         on_node_started: Callable, needs_approval: bool,
-        run_record: WorkflowRunRecord,
+        *, loop_gateway_id: str, start_node_id: str,
+        condition_choices: dict[str, str], resuming_iteration: bool,
     ) -> str:
         """执行循环体内的节点序列，支持并行网关和条件网关（不嵌套循环）。
 
@@ -571,35 +586,19 @@ class WorkflowLoopMixin:
         if not body_nodes:
             return "completed"
 
-        # 构建邻接表（限制在 body_nodes + 循环网关自身范围）
+        gateway_ids_set = {g.id for g in definition.gateways} | {loop_gateway_id}
+        body_node_ids = set(body_nodes)
+        all_ids = body_node_ids | gateway_ids_set
         adj: dict[str, list[str]] = {}
-        all_ids = set(body_nodes) | {g.id for g in definition.gateways}
         for e in definition.edges:
-            if e.source in all_ids and e.target in all_ids:
+            if e.source != loop_gateway_id and e.source in all_ids and e.target in all_ids:
                 adj.setdefault(e.source, []).append(e.target)
-
-        # 找 body_nodes 中没有入边（或入边来自循环网关）的入口节点
-        rev_adj: dict[str, list[str]] = {}
-        for e in definition.edges:
-            rev_adj.setdefault(e.target, []).append(e.source)
-
-        entry_nodes: list[str] = []
-        for nid in body_nodes:
-            upstream = rev_adj.get(nid, [])
-            # 入口节点的上游要么为空，要么只连接到网关
-            if not upstream or all(
-                uid in {g.id for g in definition.gateways} for uid in upstream
-            ):
-                entry_nodes.append(nid)
-        if not entry_nodes:
-            entry_nodes = body_nodes[:1]
 
         # 遍历 body_nodes 及其内部的网关，逐个执行
         executed: set[str] = set()
-        gateway_ids_set = {g.id for g in definition.gateways}
-        current = entry_nodes[0]
+        current = start_node_id
 
-        while current and current not in executed:
+        while current and current != loop_gateway_id and current not in executed:
             if current in disabled_ids:
                 executed.add(current)
                 next_nodes = adj.get(current, [])
@@ -625,31 +624,17 @@ class WorkflowLoopMixin:
                         bc = next_nodes[0] if next_nodes else None
                     branches.append(branch_nodes)
 
-                # 并行执行各分支
-                async def _run_branch(bn: list[str]) -> str:
-                    return await self._execute_node_sequence(
-                        definition=definition, task=task,
-                        node_ids=bn, disabled_ids=disabled_ids,
-                        shared_ws=shared_ws, parent_id=parent_id,
-                        on_node_started=on_node_started,
-                        needs_approval=needs_approval,
-                        run_record=run_record,
-                    )
-
-                branch_tasks = [
-                    asyncio.create_task(_run_branch(bn))
-                    for bn in branches
-                ]
-                outcomes: list[str] = []
-                for coro in asyncio.as_completed(branch_tasks):
-                    try:
-                        outcomes.append(await coro)
-                    except Exception:
-                        outcomes.append("failed")
-                if "retry_waiting" in outcomes:
-                    return "retry_waiting"
-                if "failed" in outcomes:
-                    return "failed"
+                # 汇聚由循环体继续遍历，分支执行和取消回收与顶层共用。
+                outcome = await self._execute_parallel_branches(
+                    definition=definition, task=task,
+                    branches=[{"nodes": nodes} for nodes in branches],
+                    converge_step={}, disabled_ids=disabled_ids,
+                    shared_ws=shared_ws, parent_id=parent_id,
+                    on_node_started=on_node_started,
+                    needs_approval=needs_approval,
+                )
+                if outcome != "completed":
+                    return outcome
 
                 for bn in branches:
                     executed.update(bn)
@@ -661,59 +646,31 @@ class WorkflowLoopMixin:
                     current = None
 
             elif gw and gw.gateway_type == "condition":
-                # 条件分支：排他执行
                 out_targets = adj.get(current, [])
-                variable_pool = dict(task.parameter_values or {})
-                for nid, ns in task.node_states.items():
-                    if ns.status == "completed" and ns.outputs:
-                        for k, v in ns.outputs.items():
-                            if k and v:
-                                variable_pool[k] = v
-
-                default_target: str | None = None
-                selected_target: str | None = None
-                for target in out_targets:
-                    edge = next(
-                        (e for e in definition.edges
-                         if e.source == current and e.target == target),
-                        None,
-                    )
-                    cond = edge.condition if edge else None
-                    if cond and cond.get("is_default"):
-                        default_target = target
-                        continue
-                    if cond and cond.get("expression", "").strip():
+                selected_target = condition_choices.get(current)
+                if selected_target is None:
+                    if resuming_iteration:
                         try:
-                            resolved = await resolve_placeholders(
-                                cond["expression"], variable_pool,
+                            selected_target = self._recover_loop_condition_target(
+                                definition, task, body_node_ids, out_targets,
+                                loop_gateway_id,
                             )
-                            if evaluate_condition(resolved):
-                                selected_target = target
-                                break
-                        except Exception:
-                            continue
-                if selected_target is None:
-                    selected_target = default_target
-
-                if selected_target is None:
+                        except ValueError as exc:
+                            logger.error("循环条件恢复失败: gateway=%s error=%s", current, exc)
+                            return "failed"
+                    if selected_target is None:
+                        selected_target = await self._select_loop_condition_target(
+                            definition, task, current, out_targets,
+                        )
+                    if selected_target is None:
+                        return "failed"
+                    condition_choices[current] = selected_target
+                    await self._save_task_state(definition.workflow_id, task)
+                elif selected_target not in out_targets:
+                    logger.error("循环条件检查点指向无效分支: gateway=%s", current)
                     return "failed"
-
-                node_def = definition.get_node(selected_target)
-                if node_def and selected_target not in disabled_ids:
-                    seq_result = await self._execute_node_sequence(
-                        definition=definition, task=task,
-                        node_ids=[selected_target],
-                        disabled_ids=disabled_ids,
-                        shared_ws=shared_ws, parent_id=parent_id,
-                        on_node_started=on_node_started,
-                        needs_approval=needs_approval,
-                        run_record=run_record,
-                    )
-                    if seq_result in {"failed", "retry_waiting"}:
-                        return seq_result
                 executed.add(current)
-                next_after = adj.get(selected_target, [])
-                current = next_after[0] if next_after and next_after[0] not in executed else None
+                current = selected_target
 
             elif definition.get_node(current):
                 # 普通可执行节点
@@ -723,7 +680,6 @@ class WorkflowLoopMixin:
                     shared_ws=shared_ws, parent_id=parent_id,
                     on_node_started=on_node_started,
                     needs_approval=needs_approval,
-                    run_record=run_record,
                 )
                 if seq_result in {"failed", "retry_waiting"}:
                     return seq_result
@@ -736,3 +692,59 @@ class WorkflowLoopMixin:
                 current = next_nodes[0] if next_nodes and next_nodes[0] not in executed else None
 
         return "completed"
+
+    @staticmethod
+    def _recover_loop_condition_target(
+        definition: WorkflowDef, task: WorkflowTask, body_node_ids: set[str],
+        targets: list[str], loop_gateway_id: str,
+    ) -> str | None:
+        """Recover a legacy choice only when the active iteration proves its path."""
+        branch_nodes = {
+            target: definition._collect_branch_nodes(
+                definition.edges, body_node_ids, target, loop_gateway_id,
+            )
+            for target in targets
+        }
+        started = {
+            node_id
+            for node_id in set().union(*branch_nodes.values())
+            if (state := task.node_states.get(node_id))
+            and (state.status != "pending" or state.next_attempt_trigger != "initial")
+        }
+        if not started:
+            return None
+        possible_targets = [target for target, nodes in branch_nodes.items() if started <= nodes]
+        if len(possible_targets) != 1:
+            raise ValueError("旧检查点无法唯一确定已执行分支")
+        return possible_targets[0]
+
+    @staticmethod
+    async def _select_loop_condition_target(
+        definition: WorkflowDef, task: WorkflowTask, gateway_id: str, targets: list[str],
+    ) -> str | None:
+        variable_pool = dict(task.parameter_values or {})
+        for state in task.node_states.values():
+            if state.status == "completed":
+                variable_pool.update({k: v for k, v in state.outputs.items() if k and v})
+
+        default_target = None
+        for target in targets:
+            edge = next(
+                (e for e in definition.edges if e.source == gateway_id and e.target == target),
+                None,
+            )
+            condition = edge.condition if edge else None
+            if not condition:
+                continue
+            if condition.get("is_default"):
+                default_target = target
+                continue
+            expression = condition.get("expression", "")
+            if expression.strip():
+                try:
+                    resolved = await resolve_placeholders(expression, variable_pool)
+                    if evaluate_condition(resolved):
+                        return target
+                except Exception:
+                    continue
+        return default_target

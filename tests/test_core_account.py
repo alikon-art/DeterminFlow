@@ -891,3 +891,22 @@ def test_cancel_login_route_is_local_and_validates_attempt_id(monkeypatch, tmp_p
         result = client.post("/api/account/login", json={"attempt_id": "safe"})
         assert result.status_code == 400
         assert result.json()["detail"]["code"] == "authorization_denied"
+
+
+def test_status_route_adds_public_name_only_when_signed_in(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("DETERMINFLOW_DESKTOP", "1")
+    app = FastAPI()
+    service = _service(tmp_path)
+    app.state.account_service = service
+    app.include_router(router)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        assert "name" not in client.get("/api/account/status").json()
+        encoded = base64.urlsafe_b64encode(
+            json.dumps({"name": "北辰"}, ensure_ascii=False).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+        service._replace_session({
+            "access_token": f"header.{encoded}.signature",
+            "refresh_token": "refresh",
+        })
+        body = client.get("/api/account/status").json()
+        assert body["signed_in"] is True and body["name"] == "北辰"

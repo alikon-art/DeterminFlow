@@ -37,6 +37,10 @@ def test_legacy_identity_and_prepared_bundle_preserve_references():
     assert skill_identity(original) == ("shared-skill", "1.2.3")
 
 
+# Root and nested traversal, POSIX/Windows absolute paths, Windows separators
+# and reserved devices, empty/dot segments, trailing dots, alternate streams,
+# edge whitespace and the two misplaced skill manifest names cover different
+# archive rules.
 @pytest.mark.parametrize("path", [
     "../escape.md", "/tmp/escape.md", "a/../../escape.md", "a\\b.md", "a//b.md",
     "a/./b.md", "C:/b.md", "CON.md", "foo/NUL.md", "foo/a.",

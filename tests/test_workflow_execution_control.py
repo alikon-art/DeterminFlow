@@ -4,11 +4,14 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 import src.workflow.manager as workflow_manager_module
 from src.workflow.definition import WorkflowTask
 from src.workflow.execution_control import ExecutionControl
 from src.workflow.manager import WorkflowManager
 from src.workflow.runtime import WorkflowRuntimeFacade
+from src.workflow.task_files import is_task_sidecar_name
 
 
 class _SessionManager:
@@ -76,6 +79,54 @@ def test_control_writes_atomically_and_activity_is_fail_closed(tmp_path: Path) -
 
     resumed = control.write("normal", reason="release:complete")
     assert resumed["accepting_new_tasks"] is True
+
+
+@pytest.mark.parametrize("name", ["task-1.memory-grant.json", "task-1.meter.json"])
+def test_activity_excludes_reserved_sidecars_but_counts_the_parent_task(tmp_path, name):
+    tasks = tmp_path / "workflows" / "wf-1" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / name).write_text('{"category":"memory"}')
+    (tasks / "task-1.json").write_text('{"status":"running"}')
+    control = ExecutionControl(tmp_path)
+    activity = control.activity()
+    assert activity["active_task_count"] == 1
+    assert activity["unreadable_task_files"] == 0
+    assert activity["skipped_task_sidecars"] == 1
+    assert not activity["quiescent"]
+    (tasks / "task-1.json").write_text('{"status":"completed"}')
+    assert control.activity()["quiescent"]
+
+
+# Each filename must pass the task filter. Broken JSON, missing status and
+# null status all fail closed.
+@pytest.mark.parametrize("name,content", [
+    ('task-1.json', '{'),
+    ('task-1.other.json', '{}'),
+    ('task-1.meter.extra.json', '{"status":null}'),
+    ('task-1.METER.json', '{'),
+    ('task.1.meter.json', '{}'),
+    ('.meter.json', '{"status":null}'),
+])
+def test_non_sidecar_invalid_tasks_still_fail_closed(tmp_path, name, content):
+    tasks = tmp_path / "workflows" / "wf-1" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / name).write_text(content)
+    assert not is_task_sidecar_name(name)
+    activity = ExecutionControl(tmp_path).activity()
+    assert activity["unreadable_task_files"] == 1
+    assert not activity["quiescent"]
+
+
+def test_sidecar_name_cannot_hide_a_symlink(tmp_path):
+    tasks = tmp_path / "workflows" / "wf-1" / "tasks"
+    tasks.mkdir(parents=True)
+    target = tmp_path / "outside.json"
+    target.write_text("{}")
+    (tasks / "task-1.meter.json").symlink_to(target)
+    activity = ExecutionControl(tmp_path).activity()
+    assert activity["unreadable_task_files"] == 1
+    assert activity["skipped_task_sidecars"] == 0
+    assert not activity["quiescent"]
 
 
 def test_manager_blocks_new_task_creation_and_existing_pending_start_while_draining(

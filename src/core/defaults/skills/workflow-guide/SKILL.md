@@ -3,12 +3,9 @@ name: workflow-guide
 description: >-
   创建、编辑、校验、运行或排查 DeterminFlow 工作流时必须先加载此技能；也适用于任务填参、节点审批、变量传递、网关、执行方案、子流程与工作区覆盖。涉及 Agent 定义、Prompt 模板或 Script Library 的专项设计时，继续加载对应 Core Skill。
 metadata:
-  display_name: workflow-guide
-  version: 3.5.0
-  author: system
-  category: workflow
-  priority: 50
-  workflow_only: false
+  version: 3.6.4
+  author: DeterminFlow
+  language: zh-CN
 ---
 
 # Workflow 操作指南
@@ -21,7 +18,7 @@ DeterminFlow 有两个工作流对象：
 - Task 是创建时冻结模板快照的运行实例；之后修改模板不会影响已有 Task。
 
 版本化 Core Skill 位于 `src/core/defaults/skills/`，运行实例由启动时同步到
-`data/skills/`。工作流业务数据始终位于 `data/workflows/{workflow_id}/`。
+`data/skills/builtin/`。工作流业务数据始终位于 `data/workflows/{workflow_id}/`。
 
 ## 操作前检查
 
@@ -45,7 +42,7 @@ DeterminFlow 有两个工作流对象：
 | 仅校验 | `POST /api/workflows/validate` |
 | 删除 | `DELETE /api/workflows/{id}` |
 | 创建 Task | `POST /api/workflows/{id}/tasks` |
-| 启动 Task | `POST /api/workflows/{id}/tasks/{task_id}/start` |
+| 启动 Task | `POST /api/workflows/{id}/tasks/{task_id}/run`；`pre_running` 状态的 Task（由 `create_and_attach_task` 或 `POST /api/workflows/{id}/pre-start` 创建）改用同路径的 `/start` |
 | 停止 Task | `POST /api/workflows/{id}/tasks/{task_id}/stop` |
 
 主会话中已有工具覆盖读取与 Task 生命周期：`list_workflows`、`get_workflow`、
@@ -62,30 +59,6 @@ Main 所有权与逐节点审批是两个独立契约。`create_and_attach_task`
 `main_takeover` 默认 `false`：Main 可以持续跟踪任务，但 Agent 节点完成后正常自动流转。
 只有显式设为 `true` 时，每个 Agent 节点的产出才进入 Main 审批；工作流中显式定义的
 Approval 节点不受该参数影响。
-
-HTTP 创建 Task 时可用 `node_model_overrides` 为指定 Agent 节点选择 Core 已配置的
-Provider 与预定义模型，并用 `node_model_params_overrides` 叠加本次 Task 的临时
-Agent `model_params`：
-
-```json
-{
-  "node_model_overrides": {
-    "writer": "provider_id:model_name"
-  },
-  "node_model_params_overrides": {
-    "writer": {
-      "temperature": 0.4,
-      "reasoning_effort": "high"
-    }
-  }
-}
-```
-
-节点 ID 必须存在且 `node_type=agent`，模型引用必须出现在 Core 当前模型列表中。选择结果会
-写入 Task 的定义快照和运行身份守卫，因此重试与恢复继续使用同一模型；Workflow 模板不会
-被修改。Core 只校验参数覆盖的外层结构，不校验参数名、类型或取值；调用方负责语义校验，
-Provider Adapter 继续按现有声明认领支持的字段。该接口不接收 API Key、Base URL、
-Provider 类型或回退模型。
 
 `get_task_status` 和 `get_task_result` 支持事件驱动等待：
 
@@ -104,7 +77,7 @@ Provider 类型或回退模型。
 `data/workflows/{workflow_id}/definition.json`。直接编辑后必须运行：
 
 ```bash
-python data/skills/workflow-guide/scripts/validate_definition.py data/workflows/{workflow_id}/definition.json
+python data/skills/builtin/workflow-guide/scripts/validate_definition.py data/workflows/{workflow_id}/definition.json
 ```
 
 可用目录或 `--all` 代替单个文件。退出码 `0` 表示通过（可含 warning），`1` 表示存在
@@ -112,14 +85,13 @@ python data/skills/workflow-guide/scripts/validate_definition.py data/workflows/
 
 ## 定义结构
 
-工作流目录由模板、内联脚本和引擎生成的运行记录组成：
+工作流目录由模板、内联脚本和引擎生成的任务记录组成：
 
 ```text
 data/workflows/{workflow_id}/
 ├── definition.json
 ├── script/
-├── tasks/
-└── runs/
+└── tasks/
 ```
 
 定义的核心字段是 `workflow_id`、`name`、`version`、`nodes`、`edges`、`gateways`、
@@ -139,17 +111,21 @@ Agent 节点的常用输出控制：
 - `output_variable` 把最后回复写入运行时变量池。
 - `save_output_to_file` 与 `output_file_path` 把最后回复保存到共享 workspace；两者可同时用。
 - `require_non_empty_output=true` 要求最后一条 LLM 回复去除首尾空白后非空。
-- `retry_empty_output_in_session=true` 只能与 `require_non_empty_output=true` 同时使用：
-  最新回复为空时在原子会话追加一次固定追问，并用无工具 Graph 防止重复副作用；追问消耗
-  重新计入节点 token。追问后仍为空才进入 `auto_retry_count` 节点重试。
 - `json_output_field` 与 `json_output_field_min_chars` 必须同时配置；前者支持
   `body`、`data.chapters.0.body` 形式的字段路径，目标必须是字符串，字数必须严格大于阈值。
-  校验发生在变量赋值和文件写入前；失败统一进入节点的 `auto_retry_count` 策略。
+  校验发生在变量赋值和文件写入前；失败立即结束当前 attempt，再进入
+  `auto_retry_count` 节点重试。
 - `auto_flow=true` 让 LLM 输出结束即成功，通常配合
   `enable_complete_node_task=false`。
-- `enable_reject_upstream` 与 `max_reject_count` 允许下游有限次打回上游。
+- `enable_reject_upstream` 只允许打回当前执行分支紧邻的前一个已完成节点，不能选择远处目标或跨网关猜测。
+  前一个 Agent 在原 Session 中追加校验反馈，`output_repair_max_count` 配置每个正式 attempt 的
+  修正次数（默认 1，0 关闭）。次数耗尽后当前 attempt 才失败，再由其 `auto_retry_count`、
+  `fail_auto_skip` 或终止策略处理；新 attempt 用新 Session 并重置修正次数。Core 自身 JSON
+  校验失败始终直接失败，不进入原会话修正。Validator 本身不独占终态失败。
 - `auto_retry_count`、`auto_retry_interval_seconds`、`fail_auto_skip` 是失败策略；必须显式评估
   重复副作用后再启用。
+- `disable_compression=true` 让节点会话不做任何摘要、裁剪或截断；上下文超过模型窗口时节点以
+  `context_window_exceeded` 直接失败。适合资料必须完整送达模型的节点。
 
 所有最终输出消费者只读取最新一条 assistant 消息。最新消息为空时不得向前寻找旧正文；
 未启用非空门禁时节点可完成但不写输出变量，文件输出仍因无正文而失败。
@@ -172,6 +148,13 @@ Script 节点新定义使用 `script_argv` 字符串数组，不使用兼容字�
 - `{{key}}`
 - `{{list_var[0]}}` 或 `{{list_var[index_var]}}`
 - `{{dict_var.key}}`
+
+`file` 变量的值是 workspace 内的路径，路径可以引用其他变量。Core 解析路径并读取文件后，
+把文件正文按字面量插入。正文中的 `{{key}}`、`{{dict_var.key}}` 和
+`{{list_var[index]}}` 保持原样。JSON 解码、按字段或下标取出正文，以及正文和模板前后的
+文字拼在一起，也不会把这份正文重新当成模板。解码后的字符按原样保留，包括花括号和
+私用区字符。同一段模板原文里靠后的已知变量会继续替换。未知占位符也保持原样，
+它后面的已知变量继续替换。
 
 `list` 与 `dict` 的值必须是合法 JSON，不能使用 Python 单引号表示。运行时变量可来自：
 
@@ -247,7 +230,7 @@ create_and_attach_task（按需显式 main_takeover=true，默认只跟踪）
 - definition 更新未生效：当前 Task 使用旧快照，重新创建 Task。
 - Main 所属任务在每个 Agent 后等待：检查 Task 的 `main_takeover` 是否被显式启用；默认值应为
   `false`，显式 Approval 节点除外。
-- file 变量为空或失败：检查实际 workspace、路径和 `required`。
+- file 变量为空或失败：检查实际 workspace、路径和 `required`。已经读到的文件正文保持字面量。JSON 解码、按字段或下标提取，以及和模板拼接，都不会再展开正文。
 - Loop 失败：检查 JSON 值、两条出边、默认退出边与循环表达式。
 - 并行保存失败：检查 parallel/converge 配对和嵌套限制。
 - Prompt section 变量未渲染：加载 `prompt-template-guide` 检查系统变量或

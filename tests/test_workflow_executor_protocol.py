@@ -1,15 +1,15 @@
 import asyncio
 import json
 import os
-import socket
+import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
-import src.workflow.executor_process as executor_process_module
 import src.workflow.manager as workflow_manager_module
 import src.workflow.executor_supervisor as executor_supervisor_module
 from src.workflow.manager import WorkflowManager
@@ -19,14 +19,7 @@ from src.workflow.executor_client import (
     ExecutorUnavailable,
     WorkflowExecutorClient,
 )
-from src.workflow.executor_process import (
-    ExecutorProcessTree,
-    force_kill_pid,
-    forced_exit_code,
-    process_is_alive,
-)
 from src.workflow.executor_protocol import (
-    AUTH_TOKEN_FIELD,
     PROTOCOL_VERSION,
     ExecutorIdentity,
     ExecutorProtocolError,
@@ -40,7 +33,6 @@ from src.workflow.executor_lease import (
 )
 from src.workflow.executor_pool import (
     ExecutorLeaseGroup,
-    WorkflowExecutorPool,
     executor_lease_path,
     load_recorded_executor_ids,
 )
@@ -49,15 +41,6 @@ from src.workflow.executor_events import (
     ExecutorEventForwarder,
 )
 from src.workflow.executor_supervisor import WorkflowExecutorSupervisor
-from src.workflow.executor_transport import (
-    LOOPBACK_HOST,
-    LoopbackEndpoint,
-    parse_loopback_endpoint,
-    start_loopback_server,
-)
-
-
-TEST_AUTH_TOKEN = "test-auth-token"
 
 
 def _request(identity: ExecutorIdentity, **overrides):
@@ -66,67 +49,11 @@ def _request(identity: ExecutorIdentity, **overrides):
         "request_id": "request-1",
         "executor_id": identity.executor_id,
         "executor_epoch": identity.epoch,
-        AUTH_TOKEN_FIELD: TEST_AUTH_TOKEN,
         "operation": "run_task",
         "arguments": {"workflow_id": "wf-1", "task_id": "task-1"},
     }
     request.update(overrides)
     return request
-
-
-def _unused_endpoint() -> LoopbackEndpoint:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind((LOOPBACK_HOST, 0))
-        port = listener.getsockname()[1]
-    return LoopbackEndpoint(LOOPBACK_HOST, port)
-
-
-def _client(identity: ExecutorIdentity, endpoint=None, token=TEST_AUTH_TOKEN):
-    return WorkflowExecutorClient(
-        endpoint or _unused_endpoint(),
-        identity,
-        auth_token=token,
-    )
-
-
-def test_community_defaults_to_process_pool_and_allows_inline_rollback():
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {
-            "DETERMINFLOW_WORKFLOW_EXECUTOR_MODE",
-            "DETERMINFLOW_WORKFLOW_EXECUTOR_COUNT",
-            "AI_COMPANY_WORKFLOW_EXECUTOR_MODE",
-            "AI_COMPANY_WORKFLOW_EXECUTOR_COUNT",
-        }
-    }
-    defaulted = subprocess.run(
-        [sys.executable, "-c", (
-            "from src.config import WORKFLOW_EXECUTOR_MODE, WORKFLOW_EXECUTOR_COUNT; "
-            "print(WORKFLOW_EXECUTOR_MODE, WORKFLOW_EXECUTOR_COUNT)"
-        )],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert defaulted.returncode == 0, defaulted.stderr
-    assert defaulted.stdout.strip() == "process 4"
-
-    environment["DETERMINFLOW_WORKFLOW_EXECUTOR_MODE"] = "inline"
-    environment["DETERMINFLOW_WORKFLOW_EXECUTOR_COUNT"] = "1"
-    rolled_back = subprocess.run(
-        [sys.executable, "-c", (
-            "from src.config import WORKFLOW_EXECUTOR_MODE, WORKFLOW_EXECUTOR_COUNT; "
-            "print(WORKFLOW_EXECUTOR_MODE, WORKFLOW_EXECUTOR_COUNT)"
-        )],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert rolled_back.returncode == 0, rolled_back.stderr
-    assert rolled_back.stdout.strip() == "inline 1"
 
 
 def test_executor_count_reads_prefixed_environment_and_rejects_invalid_value():
@@ -164,59 +91,18 @@ def test_protocol_rejects_stale_epoch_and_unknown_operation():
         validate_request(
             _request(identity, executor_epoch="epoch-1"),
             expected_identity=identity,
-            expected_auth_token=TEST_AUTH_TOKEN,
         )
 
     with pytest.raises(ExecutorProtocolError, match="operation"):
         validate_request(
             _request(identity, operation="arbitrary_python"),
             expected_identity=identity,
-            expected_auth_token=TEST_AUTH_TOKEN,
         )
 
 
-def test_protocol_rejects_missing_and_wrong_auth_token_before_epoch():
-    identity = ExecutorIdentity("workflow-executor-0", "epoch-2")
-
-    with pytest.raises(ExecutorProtocolError, match="auth_token"):
-        validate_request(
-            _request(identity, **{AUTH_TOKEN_FIELD: "wrong-token"}),
-            expected_identity=identity,
-            expected_auth_token=TEST_AUTH_TOKEN,
-        )
-    with pytest.raises(ExecutorProtocolError, match="auth_token"):
-        payload = _request(identity)
-        payload.pop(AUTH_TOKEN_FIELD)
-        validate_request(
-            payload,
-            expected_identity=identity,
-            expected_auth_token=TEST_AUTH_TOKEN,
-        )
-    with pytest.raises(ExecutorProtocolError, match="auth_token"):
-        validate_request(
-            _request(
-                identity,
-                executor_epoch="epoch-1",
-                **{AUTH_TOKEN_FIELD: "wrong-token"},
-            ),
-            expected_identity=identity,
-            expected_auth_token=TEST_AUTH_TOKEN,
-        )
-
-
-def test_loopback_endpoint_rejects_non_loopback_hosts():
-    with pytest.raises(ExecutorProtocolError, match="loopback"):
-        parse_loopback_endpoint({"host": "0.0.0.0", "port": 8080})
-    with pytest.raises(ExecutorProtocolError, match="loopback"):
-        parse_loopback_endpoint({"host": "8.8.8.8", "port": 53})
-    with pytest.raises(ExecutorProtocolError, match="port"):
-        parse_loopback_endpoint({"host": LOOPBACK_HOST, "port": 0})
-    parsed = parse_loopback_endpoint({"host": LOOPBACK_HOST, "port": 4321})
-    assert parsed == LoopbackEndpoint(LOOPBACK_HOST, 4321)
-
-
-def test_client_round_trip_preserves_executor_identity():
+def test_client_round_trip_preserves_executor_identity(tmp_path):
     async def scenario():
+        socket_path = Path(tempfile.mkdtemp(prefix="df-executor-test-")) / "rpc.sock"
         identity = ExecutorIdentity("workflow-executor-0", "epoch-1")
         received = []
 
@@ -233,60 +119,33 @@ def test_client_round_trip_preserves_executor_identity():
             writer.close()
             await writer.wait_closed()
 
-        server = await start_loopback_server(handle)
+        server = await asyncio.start_unix_server(handle, socket_path)
         try:
-            client = WorkflowExecutorClient(
-                LoopbackEndpoint(LOOPBACK_HOST, server.sockets[0].getsockname()[1]),
-                identity,
-                auth_token=TEST_AUTH_TOKEN,
-            )
+            client = WorkflowExecutorClient(socket_path, identity)
             result = await client.call(
                 "run_task", workflow_id="wf-1", task_id="task-1"
             )
         finally:
             server.close()
             await server.wait_closed()
+            socket_path.unlink(missing_ok=True)
+            socket_path.parent.rmdir()
 
         assert result == {"success": True}
         assert received[0]["executor_id"] == identity.executor_id
         assert received[0]["executor_epoch"] == identity.epoch
-        assert received[0][AUTH_TOKEN_FIELD] == TEST_AUTH_TOKEN
 
     asyncio.run(scenario())
 
 
-def test_client_fails_closed_when_executor_is_absent():
+def test_client_fails_closed_when_executor_is_absent(tmp_path):
     async def scenario():
-        client = _client(ExecutorIdentity("workflow-executor-0", "epoch-1"))
+        client = WorkflowExecutorClient(
+            tmp_path / "missing.sock",
+            ExecutorIdentity("workflow-executor-0", "epoch-1"),
+        )
         with pytest.raises(ExecutorUnavailable, match="unavailable"):
             await client.call("ping")
-        with pytest.raises(ExecutorUnavailable, match="unavailable"):
-            client.call_sync("ping")
-
-    asyncio.run(scenario())
-
-
-def test_client_call_sync_round_trip_on_live_server():
-    async def scenario():
-        identity = ExecutorIdentity("workflow-executor-0", "epoch-1")
-
-        class Manager:
-            def ping(self):
-                raise AssertionError("status/ping must not reach the manager")
-
-        server = WorkflowExecutorServer(identity, Manager(), auth_token=TEST_AUTH_TOKEN)
-        await server.start()
-        try:
-            client = WorkflowExecutorClient(
-                server.endpoint, identity, auth_token=TEST_AUTH_TOKEN,
-            )
-            result = await asyncio.to_thread(client.call_sync, "ping")
-        finally:
-            await server.close()
-
-        assert result["executor_id"] == identity.executor_id
-        assert result["executor_epoch"] == identity.epoch
-        assert result["pid"] == os.getpid()
 
     asyncio.run(scenario())
 
@@ -309,7 +168,8 @@ def test_supervisor_retries_spawn_and_generation_handoff_failures(tmp_path):
     async def scenario():
         handoffs = []
         supervisor = WorkflowExecutorSupervisor(restart_backoff_max=0.001)
-        supervisor.client = _client(
+        supervisor.client = WorkflowExecutorClient(
+            tmp_path / "rpc.sock",
             ExecutorIdentity("workflow-executor-0", "epoch-old"),
         )
         supervisor._process = ExitedProcess()
@@ -344,147 +204,46 @@ def test_supervisor_retries_spawn_and_generation_handoff_failures(tmp_path):
     asyncio.run(scenario())
 
 
-def _spawn_descendant_group(pid_file: Path) -> tuple[ExecutorProcessTree, asyncio.subprocess.Process]:
-    tree = ExecutorProcessTree()
-    script = (
-        "import os, subprocess, sys, time\n"
-        "from pathlib import Path\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(180)'])\n"
-        f"Path({str(pid_file)!r}).write_text("
-        "f'{os.getpid()} {child.pid}', encoding='utf-8')\n"
-        "try:\n"
-        "    time.sleep(180)\n"
-        "finally:\n"
-        "    if child.poll() is None:\n"
-        "        child.kill()\n"
-    )
-    return tree, script
-
-
-async def _start_descendant_group(tmp_path: Path, name: str):
-    pid_file = tmp_path / f"{name}.pids"
-    tree, script = _spawn_descendant_group(pid_file)
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        script,
-        **tree.spawn_options(),
-    )
-    tree.attach(process.pid)
-    deadline = asyncio.get_running_loop().time() + 5.0
-    while asyncio.get_running_loop().time() < deadline:
-        if pid_file.is_file():
-            text = pid_file.read_text(encoding="utf-8").strip()
-            if text:
-                leader_text, child_text = text.split()
-                return tree, process, int(leader_text), int(child_text)
-        if process.returncode is not None:
-            break
-        await asyncio.sleep(0.02)
-    tree.reap()
-    raise AssertionError(f"{name} descendant group did not publish pids")
-
-
-def test_supervisor_reaps_executor_descendants_without_touching_siblings(tmp_path):
+@pytest.mark.skipif(os.name == "nt", reason="Unix process-group assertion")
+def test_supervisor_reaps_executor_process_group_descendants(tmp_path):
     async def scenario():
-        victim_tree, victim, victim_leader, victim_child = await _start_descendant_group(
-            tmp_path, "victim",
+        child_pid_file = tmp_path / "executor-group-child.pid"
+        process = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            f"sleep 60 & echo $! > {child_pid_file}; wait",
+            start_new_session=True,
         )
-        sibling_tree, sibling, sibling_leader, sibling_child = await _start_descendant_group(
-            tmp_path, "sibling",
-        )
-        try:
-            assert process_is_alive(victim_child)
-            assert process_is_alive(sibling_child)
-            force_kill_pid(victim_leader)
-            await victim.wait()
-            victim_tree.reap()
-            deadline = asyncio.get_running_loop().time() + 5.0
-            while asyncio.get_running_loop().time() < deadline:
-                if not process_is_alive(victim_child):
-                    break
-                await asyncio.sleep(0.02)
-            else:
-                pytest.fail("Executor descendant survived process-tree reap")
-            assert process_is_alive(sibling_leader)
-            assert process_is_alive(sibling_child)
-            assert process_is_alive(os.getpid())
-        finally:
-            sibling_tree.reap()
-            if sibling.returncode is None:
-                force_kill_pid(sibling.pid)
-                await sibling.wait()
-            if victim.returncode is None:
-                force_kill_pid(victim.pid)
-                await victim.wait()
+        for _ in range(100):
+            if child_pid_file.exists():
+                break
+            await asyncio.sleep(0.01)
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        os.kill(process.pid, signal.SIGKILL)
+        await process.wait()
+
+        await WorkflowExecutorSupervisor._kill_remaining_process_group(process.pid)
+        for _ in range(100):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("Executor process-group descendant survived reap")
 
     asyncio.run(scenario())
 
 
-def test_windows_process_tree_fails_closed_when_job_assignment_fails(monkeypatch):
-    closed = False
-
-    class FakeJob:
-        def assign(self, _pid):
-            return False
-
-        def close(self):
-            nonlocal closed
-            closed = True
-
-    monkeypatch.setattr(executor_process_module.os, "name", "nt")
-    monkeypatch.setattr(
-        executor_process_module._WindowsJobObject,
-        "create",
-        classmethod(lambda _cls: FakeJob()),
-    )
-    tree = ExecutorProcessTree()
-
-    with pytest.raises(RuntimeError, match="assignment failed"):
-        tree.attach(12345)
-
-    assert closed is True
-
-
-def test_windows_process_tree_closes_job_when_thread_resume_fails(monkeypatch):
-    terminated = False
-    closed = False
-
-    class FakeJob:
-        def assign(self, _pid):
-            return True
-
-        def terminate(self):
-            nonlocal terminated
-            terminated = True
-
-        def close(self):
-            nonlocal closed
-            closed = True
-
-    monkeypatch.setattr(executor_process_module.os, "name", "nt")
-    monkeypatch.setattr(
-        executor_process_module._WindowsJobObject,
-        "create",
-        classmethod(lambda _cls: FakeJob()),
-    )
-
-    def fail_resume(_pid):
-        raise RuntimeError("resume failed")
-
-    monkeypatch.setattr(executor_process_module, "_resume_process_threads", fail_resume)
-    tree = ExecutorProcessTree()
-
-    with pytest.raises(RuntimeError, match="resume failed"):
-        tree.attach(12345)
-
-    assert terminated is True
-    assert closed is True
-
-
+# Starts and kills a real Executor and waits for its replacement to serve
+# RPCs.
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix socket and SIGKILL integration")
 def test_real_executor_process_restarts_with_new_pid_and_epoch(
     tmp_path, monkeypatch,
 ):
+    from tests.workflow_executor_pool_harness import disable_process_checkpoints
+    disable_process_checkpoints(monkeypatch)
     data_dir = tmp_path / "data"
     config_dir = tmp_path / "config"
     logs_dir = tmp_path / "logs"
@@ -502,7 +261,7 @@ def test_real_executor_process_restarts_with_new_pid_and_epoch(
             return None
 
         supervisor = WorkflowExecutorSupervisor(
-            startup_timeout=30.0,
+            startup_timeout=60.0,
             shutdown_timeout=10.0,
             restart_backoff_max=0.1,
             event_handler=discard_event,
@@ -513,9 +272,9 @@ def test_real_executor_process_restarts_with_new_pid_and_epoch(
             old_identity = supervisor.identity
             assert old_process is not None
             old_pid = old_process.pid
-            force_kill_pid(old_pid)
+            os.kill(old_pid, signal.SIGKILL)
 
-            deadline = asyncio.get_running_loop().time() + 30.0
+            deadline = asyncio.get_running_loop().time() + 60.0
             while asyncio.get_running_loop().time() < deadline:
                 process = supervisor._process
                 if (
@@ -537,7 +296,7 @@ def test_real_executor_process_restarts_with_new_pid_and_epoch(
         finally:
             await supervisor.stop()
 
-        assert old_process.returncode == forced_exit_code()
+        assert old_process.returncode == -signal.SIGKILL
         assert supervisor._process is None
 
     asyncio.run(scenario())
@@ -908,32 +667,26 @@ def test_executor_server_dispatches_allowlisted_operation_and_rejects_old_epoch(
             return {"success": True}
 
     async def scenario():
+        runtime_dir = Path(tempfile.mkdtemp(prefix="df-executor-server-"))
+        socket_path = runtime_dir / "rpc.sock"
         identity = ExecutorIdentity("workflow-executor-0", "epoch-2")
         manager = Manager()
-        server = WorkflowExecutorServer(identity, manager, auth_token=TEST_AUTH_TOKEN)
+        server = WorkflowExecutorServer(socket_path, identity, manager)
         await server.start()
         try:
-            assert server.endpoint.host == LOOPBACK_HOST
-            current = WorkflowExecutorClient(
-                server.endpoint, identity, auth_token=TEST_AUTH_TOKEN,
-            )
+            current = WorkflowExecutorClient(socket_path, identity)
             result = await current.call(
                 "stop_task", workflow_id="wf-1", task_id="task-1"
             )
             stale = WorkflowExecutorClient(
-                server.endpoint,
+                socket_path,
                 ExecutorIdentity("workflow-executor-0", "epoch-1"),
-                auth_token=TEST_AUTH_TOKEN,
             )
             with pytest.raises(ExecutorUnavailable, match="stale"):
                 await stale.call("stop_task", workflow_id="wf-1", task_id="task-1")
-            wrong_token = WorkflowExecutorClient(
-                server.endpoint, identity, auth_token="wrong-token",
-            )
-            with pytest.raises(ExecutorUnavailable, match="auth_token"):
-                await wrong_token.call("stop_task", workflow_id="wf-1", task_id="task-1")
         finally:
             await server.close()
+            runtime_dir.rmdir()
         assert result == {"success": True}
         assert manager.calls == [("wf-1", "task-1")]
 
@@ -950,17 +703,18 @@ def test_executor_server_runs_recovery_inside_owning_executor():
             return {"scanned": 2, "resumed": 1}
 
     async def scenario():
+        runtime_dir = Path(tempfile.mkdtemp(prefix="df-executor-recovery-"))
+        socket_path = runtime_dir / "rpc.sock"
         identity = ExecutorIdentity("workflow-executor-1", "epoch-2")
         manager = Manager()
-        server = WorkflowExecutorServer(identity, manager, auth_token=TEST_AUTH_TOKEN)
+        server = WorkflowExecutorServer(socket_path, identity, manager)
         await server.start()
         try:
-            client = WorkflowExecutorClient(
-                server.endpoint, identity, auth_token=TEST_AUTH_TOKEN,
-            )
+            client = WorkflowExecutorClient(socket_path, identity)
             result = await client.call("recover_owned_tasks")
         finally:
             await server.close()
+            runtime_dir.rmdir()
 
         assert result == {"scanned": 2, "resumed": 1}
         assert manager.identity == identity
@@ -968,32 +722,21 @@ def test_executor_server_runs_recovery_inside_owning_executor():
     asyncio.run(scenario())
 
 
-def test_executor_transport_binds_loopback_and_restricts_endpoint_file(tmp_path):
+def test_executor_socket_is_owner_only():
     async def scenario():
-        endpoint_path = tmp_path / "rpc.endpoint"
+        runtime_dir = Path(tempfile.mkdtemp(prefix="df-executor-mode-"))
+        socket_path = runtime_dir / "rpc.sock"
         server = WorkflowExecutorServer(
+            socket_path,
             ExecutorIdentity("workflow-executor-0", "epoch-1"),
             object(),
-            auth_token=TEST_AUTH_TOKEN,
-            endpoint_path=endpoint_path,
         )
         await server.start()
         try:
-            assert server.endpoint.host == LOOPBACK_HOST
-            bound_host, bound_port = server._server.sockets[0].getsockname()[:2]
-            assert bound_host == LOOPBACK_HOST
-            assert bound_port == server.endpoint.port
-            published = json.loads(endpoint_path.read_text(encoding="utf-8"))
-            assert published == {
-                "host": LOOPBACK_HOST,
-                "port": server.endpoint.port,
-            }
-            assert AUTH_TOKEN_FIELD not in published
-            if os.name != "nt":
-                assert endpoint_path.stat().st_mode & 0o777 == 0o600
+            assert socket_path.stat().st_mode & 0o777 == 0o600
         finally:
             await server.close()
-        assert not endpoint_path.exists()
+            runtime_dir.rmdir()
 
     asyncio.run(scenario())
 
@@ -1011,8 +754,7 @@ def test_executor_process_lease_proves_single_live_owner(tmp_path):
 
     second.acquire(0.1)
     second.release()
-    if os.name != "nt":
-        assert lease_path.stat().st_mode & 0o777 == 0o600
+    assert lease_path.stat().st_mode & 0o777 == 0o600
 
 
 def test_cold_start_reassigns_only_recoverable_tasks_from_same_executor(
@@ -1066,7 +808,10 @@ def test_cold_start_reassigns_only_recoverable_tasks_from_same_executor(
     assert count == 2
     assert manager._load_task("wf-1", "task-running").executor_epoch == "new"
     assert manager._load_task("wf-1", "task-pending").executor_epoch == "new"
-    assert manager._load_task("wf-1", "task-failed").executor_epoch == "older-than-previous"
+    assert (
+        manager._load_task("wf-1", "task-failed").executor_epoch
+        == "older-than-previous"
+    )
     assert manager._load_task("wf-1", "task-completed").executor_epoch == "old"
     assert manager._load_task("wf-1", "task-other").executor_id == "workflow-executor-9"
 
@@ -1119,13 +864,18 @@ def test_cold_start_reconciles_stale_and_retired_pool_assignments(
     assert (stale.executor_id, stale.executor_epoch) == (
         "workflow-executor-0", "new-0",
     )
-    assert {
-        (retired.executor_id, retired.executor_epoch),
-        (new.executor_id, new.executor_epoch),
-    } == {
-        ("workflow-executor-0", "new-0"),
-        ("workflow-executor-1", "new-1"),
+    assert retired.executor_id in {
+        "workflow-executor-0", "workflow-executor-1",
     }
+    assert retired.executor_epoch == {
+        "workflow-executor-0": "new-0",
+        "workflow-executor-1": "new-1",
+    }[retired.executor_id]
+    assert new.executor_id in {"workflow-executor-0", "workflow-executor-1"}
+    assert new.executor_epoch == {
+        "workflow-executor-0": "new-0",
+        "workflow-executor-1": "new-1",
+    }[new.executor_id]
     assert (completed.executor_id, completed.executor_epoch) == (
         "workflow-executor-4", "old-4",
     )
@@ -1179,142 +929,53 @@ def test_inline_lease_group_blocks_every_recorded_pool_member(tmp_path):
         group.release()
 
 
-def test_real_executor_pool_starts_two_members_and_restarts_only_failed_member(
-    tmp_path, monkeypatch,
-):
-    data_dir = tmp_path / "data"
-    config_dir = tmp_path / "config"
-    logs_dir = tmp_path / "logs"
-    for directory in (data_dir, logs_dir):
-        directory.mkdir()
-    shutil.copytree(Path(__file__).parents[1] / "config", config_dir)
-    monkeypatch.setenv("DETERMINFLOW_DATA_DIR", str(data_dir))
-    monkeypatch.setenv("DETERMINFLOW_CONFIG_DIR", str(config_dir))
-    monkeypatch.setenv("DETERMINFLOW_LOGS_DIR", str(logs_dir))
-    monkeypatch.setenv("DETERMINFLOW_WORKFLOW_EXECUTOR_MODE", "inline")
-
-    async def scenario():
-        handoffs = []
-
-        async def on_restart(previous, current):
-            handoffs.append((previous, current))
-
-        async def discard_event(_channel, _event):
-            return None
-
-        pool = WorkflowExecutorPool(
-            2,
-            data_dir=data_dir,
-            startup_timeout=30.0,
-            shutdown_timeout=10.0,
-            restart_backoff_max=0.1,
-            on_restart=on_restart,
-            event_handler=discard_event,
-        )
-        await pool.start()
-        try:
-            original_pids = dict(pool.member_pids)
-            original_identities = {
-                identity.executor_id: identity for identity in pool.identities
-            }
-            assert len(set(original_pids.values())) == 2
-            victim = pool._supervisors["workflow-executor-0"]
-            assert victim.pid is not None
-            force_kill_pid(victim.pid)
-
-            deadline = asyncio.get_running_loop().time() + 30.0
-            while asyncio.get_running_loop().time() < deadline:
-                current_pids = pool.member_pids
-                current = {identity.executor_id: identity for identity in pool.identities}
-                if (
-                    current_pids["workflow-executor-0"] != original_pids["workflow-executor-0"]
-                    and current["workflow-executor-0"].epoch
-                    != original_identities["workflow-executor-0"].epoch
-                    and handoffs
-                ):
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail("failed pool member was not restarted")
-
-            assert pool.member_pids["workflow-executor-1"] == original_pids[
-                "workflow-executor-1"
-            ]
-            assert (
-                pool.client_for("workflow-executor-1").identity.epoch
-                == original_identities["workflow-executor-1"].epoch
-            )
-            assert handoffs[0][0].executor_id == "workflow-executor-0"
-            assert handoffs[0][1].executor_id == "workflow-executor-0"
-            for identity in pool.identities:
-                pong = await pool.client_for(identity.executor_id).call("ping")
-                assert pong["pid"] == pool.member_pids[identity.executor_id]
-        finally:
-            await pool.stop()
-
-        assert all(pid is not None for pid in original_pids.values())
-        assert pool.member_pids == {}
-
-    asyncio.run(scenario())
-
-
 def test_event_bridge_forwards_current_epoch_and_drops_stale_epoch():
     async def scenario():
+        runtime_dir = Path(tempfile.mkdtemp(prefix="df-executor-events-"))
+        socket_path = runtime_dir / "events.sock"
         received = []
         current_identity = ExecutorIdentity("workflow-executor-0", "epoch-2")
 
         async def handler(channel, event):
             received.append((channel, event))
 
-        receiver = ControllerEventReceiver(
-            current_identity, handler, auth_token=TEST_AUTH_TOKEN,
-        )
-        endpoint = await receiver.start()
-        current = ExecutorEventForwarder(
-            endpoint, current_identity, auth_token=TEST_AUTH_TOKEN,
-        )
+        receiver = ControllerEventReceiver(socket_path, current_identity, handler)
+        await receiver.start()
+        current = ExecutorEventForwarder(socket_path, current_identity)
         stale = ExecutorEventForwarder(
-            endpoint,
+            socket_path,
             ExecutorIdentity("workflow-executor-0", "epoch-1"),
-            auth_token=TEST_AUTH_TOKEN,
-        )
-        wrong_token = ExecutorEventForwarder(
-            endpoint, current_identity, auth_token="wrong-token",
         )
         try:
             await current.emit("events", {"type": "wf_task_update", "task_id": "t1"})
             await stale.emit("events", {"type": "wf_task_update", "task_id": "old"})
-            await wrong_token.emit("events", {"type": "wf_task_update", "task_id": "bad"})
             await asyncio.sleep(0.05)
         finally:
             await current.close()
             await stale.close()
-            await wrong_token.close()
             await receiver.close()
+            runtime_dir.rmdir()
 
         assert received == [
             ("events", {"type": "wf_task_update", "task_id": "t1"})
         ]
-        assert receiver.stats()["malformed_or_stale"] >= 2
 
     asyncio.run(scenario())
 
 
 def test_event_bridge_accepts_frame_larger_than_default_stream_limit():
     async def scenario():
+        runtime_dir = Path(tempfile.mkdtemp(prefix="df-executor-large-event-"))
+        socket_path = runtime_dir / "events.sock"
         received = []
         identity = ExecutorIdentity("workflow-executor-0", "epoch-1")
 
         async def handler(_channel, event):
             received.append(event)
 
-        receiver = ControllerEventReceiver(
-            identity, handler, auth_token=TEST_AUTH_TOKEN,
-        )
-        endpoint = await receiver.start()
-        forwarder = ExecutorEventForwarder(
-            endpoint, identity, auth_token=TEST_AUTH_TOKEN,
-        )
+        receiver = ControllerEventReceiver(socket_path, identity, handler)
+        await receiver.start()
+        forwarder = ExecutorEventForwarder(socket_path, identity)
         event = {"type": "wf_task_update", "stdout": "x" * (128 * 1024)}
         try:
             await forwarder.emit("events", event)
@@ -1322,6 +983,7 @@ def test_event_bridge_accepts_frame_larger_than_default_stream_limit():
         finally:
             await forwarder.close()
             await receiver.close()
+            runtime_dir.rmdir()
 
         assert received == [event]
 

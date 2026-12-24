@@ -1,23 +1,24 @@
 # 社区版更新
 
-当前正式版为 [v1.1.1](../desktop/release-notes/v1.1.1.md)。v1.1.0 的安装包说明见
-[v1.1.0 更新日志](../desktop/release-notes/v1.1.0.md)。
+各版本的完整说明见 [`desktop/release-notes/`](../desktop/release-notes/v2.0.0.md) 和
+[GitHub Releases](https://github.com/alikon-art/DeterminFlow/releases)。
 
-- 资源广场：发现、发布和审核状态交互，Skill 安装、更新、卸载、来源识别与摘要校验；本地内容来源与线上资源身份分离。
-- 统一账户：浏览器授权、状态刷新、取消登录，以及桌面登录完成后的返回唤起。账户与资源广场的托管服务不包含在 Core 源码中。
-- 执行可靠性：统一重试预算、恢复超时、活跃任务索引、会话目录与永久 Provider 错误处理。
-- 插件管理：独立服务预检、状态刷新、首次启用提示和托管扩展诊断。公益模型作为可选插件分发。
-- 界面：统一语义颜色与弹窗、资源详情和发布表单、Skill 更新导航。
-- 桌面：登录唤起协议和 macOS 构建支持；保留 Windows 执行器、本地 TCP 身份校验、进程树回收和公开安装包构建锁。
+## v2
 
-## 2026-09-11 已纳入 v1.1.1
+- 定位为免费给个人使用的 agent 框架，许可证改为 Sustainable Use License 1.0，见 [LICENSING.md](../LICENSING.md)。
+- 界面源码不再公开，只随 Windows x64 和 Apple 芯片 Mac 的官方桌面安装包提供；不再提供 Docker 启动方式。
+- 新增 CLI 供应商，会话检查点默认打开。
+- 只支持单进程执行器，默认只监听本机，只用 SQLite。
+- 去掉的功能：插件中间件、插件后台进程、记忆、持久工作区、任务级模型配置、产品助手会话。
 
-- 设置页改为分类注册表：外观、模型、压缩、插件、记忆和工作区接口分栏保存。
-- 资源广场支持单个 Skill 的多文件包。
-- 输入框 `@` 引用 Prompt、Agent、Skill、Rule、Workflow 和会话；加号插入 `@`。会话侧栏支持本机置顶。
-- 增加内置社区插件源：`https://github.com/alikon-art/DeterminFlow-Community-Plugins.git`，跟踪 `main`。来源标记为社区，安装仍按第三方信任并要求确认同机同权限风险。官方源、Gitee 镜像和 R2 Registry 保持原样。
-- Core 补齐长期记忆和工作区的宿主接口、设置项与注册方法。没有记忆插件或工作区插件时，这些接口保持空闲，不会假装已经提供存储或召回。对应插件本身不同步。
-- 官方和社区插件仓库显示名改为「DeterminFlow 官方插件」「DeterminFlow 社区插件」。从社区或第三方仓库安装插件时，先弹出风险确认对话框，确认后才提交安装。
-- 引导页、Windows 多 Executor、v1.1.0 发行包装和社区默认 Prompt/Rule/Skill 仍以社区已有修改为准。
+从 v1 升级可能破坏原有工作区，请先备份，再完整卸载后重装。步骤见
+[README 的“从 v1 升级”](../README.md#upgrade-from-v1)。
 
-社区版的默认 Prompt、Rule、Skill、发行版本和官方插件锁独立维护。v1.1.0 及更早的安装包、Tag 和签名保持不变；v1.1.1 以独立 Tag 和安装包发布。
+## v1.x
+
+v1.x 不再维护：不再发布新版本，也不再修复其中的问题，包括安全问题。需要修复请升级到 v2。
+
+v1.1.1 及以前的版本仍按 AGPL-3.0-only 提供，已发布的安装包、标签和签名保持不变。
+
+- [v1.1.1](../desktop/release-notes/v1.1.1.md)：内置社区插件源、设置分类、`@` 引用资源、Skill 多文件包，以及记忆和工作区的宿主接口。
+- [v1.1.0](../desktop/release-notes/v1.1.0.md)：资源广场、统一账户和 macOS 安装包。

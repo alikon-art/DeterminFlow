@@ -12,6 +12,9 @@ from src.core.provider_adapters import build_provider_request
 
 
 class FakeModelManager:
+    def get_model_provider_type(self, _provider_id, _model_name):
+        return "openai"
+
     def get_default_params(self):
         return {
             "temperature": 0.7,
@@ -72,6 +75,29 @@ def test_stream_chunk_timeout_is_forwarded_from_agent_params():
     assert kwargs["stream_chunk_timeout"] == 300.0
 
 
+@pytest.mark.parametrize("params,expected", [
+    ({}, {"thinking_budget": 4096}),
+    ({"reasoning_effort": "low"}, {"reasoning_effort": "low"}),
+    ({"reasoning_effort": "medium", "thinking_budget": None}, {"reasoning_effort": "medium"}),
+    ({"reasoning_effort": None, "thinking_budget": 2048}, {"thinking_budget": 2048}),
+    ({"thinking_budget": None}, {"reasoning_effort": "xhigh"}),
+])
+def test_qwen_effort_and_budget_overrides_respect_global_defaults(params, expected):
+    class QwenManager(FakeModelManager):
+        def get_default_params(self):
+            return {"reasoning_effort": "high", "thinking_budget": 4096}
+
+        def get_model_provider_type(self, _provider_id, _model_name):
+            return "qwen"
+
+        def build_provider_request(self, _provider_id, params, provider, *, model_name=None):
+            return build_provider_request("qwen", params, provider)
+
+    kwargs = {}
+    _merge_params(QwenManager(), "relay", "qwen", {}, params, kwargs)
+    assert kwargs["extra_body"] == expected
+
+
 @pytest.mark.parametrize("timeout", [0, -1, True, float("nan"), float("inf")])
 def test_stream_chunk_timeout_rejects_non_positive_or_non_finite_values(timeout):
     with pytest.raises(ValueError, match="finite positive number"):
@@ -108,6 +134,7 @@ def test_anthropic_adapter_claims_and_maps_only_supported_fields():
             "output_config": {"effort": "medium"},
         },
         "extra_body": {},
+        "model_kwargs": {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
     }
 
 
@@ -209,11 +236,15 @@ def test_create_llm_selects_native_anthropic_client(tmp_path, monkeypatch):
     )
 
     assert isinstance(llm, ChatAnthropic)
+    assert llm.resolved_model_id == "anthropic:claude-sonnet-4-6"
+    assert "test-key" not in llm.resolved_model_id
+    assert "api.anthropic.com" not in llm.resolved_model_id
     assert llm.thinking == {"type": "enabled", "budget_tokens": 2048}
     assert llm.output_config == {"effort": "medium"}
     assert llm.max_tokens == 8192
     assert llm.temperature is None
-    assert llm.model_kwargs == {}
+    # Without this marker Anthropic writes and reads no prompt cache.
+    assert llm.model_kwargs == {"cache_control": {"type": "ephemeral", "ttl": "1h"}}
     assert str(llm._client.base_url) == "https://api.anthropic.com"
 
 
@@ -254,6 +285,9 @@ def test_create_llm_uses_selected_openai_adapter_on_relay(tmp_path, monkeypatch)
         model_params={"reasoning_effort": "medium"},
     )
 
+    assert llm.resolved_model_id == "determinflow-public:gpt-5.6-luna"
+    assert "test-key" not in llm.resolved_model_id
+    assert "relay.example.test" not in llm.resolved_model_id
     assert llm.use_responses_api is True
     assert llm.reasoning_effort == "medium"
     assert str(llm.root_client.base_url) == "https://relay.example.test/v1/"
@@ -403,3 +437,96 @@ def test_ainvoke_retry_preserves_implicit_parent_callbacks():
 
     assert calls == 1
     assert tokens == ["partial"]
+
+
+# --- Merged from test_startup_llm.py ---
+import asyncio
+
+import pytest
+
+from src.core import llm_client
+
+
+class _FakeLLM:
+    def __init__(self) -> None:
+        self.bound_tools = None
+        self.bind_options = None
+
+    def bind_tools(self, tools, **kwargs):
+        self.bound_tools = tools
+        self.bind_options = kwargs
+        return self
+
+    async def ainvoke(self, value, **_kwargs):
+        return f"ready:{value}"
+
+
+def test_startup_llm_defers_missing_api_key_until_first_model_call(monkeypatch) -> None:
+    fake_llm = _FakeLLM()
+    attempts = 0
+
+    def fake_create_llm(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise llm_client.ModelCredentialNotConfiguredError("missing test key")
+        return fake_llm
+
+    monkeypatch.setattr(llm_client, "create_llm", fake_create_llm)
+
+    startup_llm = llm_client.create_startup_llm(streaming=True)
+    bound = startup_llm.bind_tools(["tool-a"], strict=True)
+    result = asyncio.run(bound.ainvoke("hello"))
+
+    assert result == "ready:hello"
+    assert attempts == 2
+    assert fake_llm.bound_tools == ["tool-a"]
+    assert fake_llm.bind_options == {"strict": True}
+
+    assert asyncio.run(bound.ainvoke("again")) == "ready:again"
+    assert attempts == 2
+
+
+def test_deferred_startup_llm_remains_retryable_after_an_unconfigured_call(
+    monkeypatch,
+) -> None:
+    fake_llm = _FakeLLM()
+    attempts = 0
+
+    def fake_create_llm(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise llm_client.ModelCredentialNotConfiguredError("missing test key")
+        return fake_llm
+
+    monkeypatch.setattr(llm_client, "create_llm", fake_create_llm)
+
+    startup_llm = llm_client.create_startup_llm(streaming=True)
+
+    with pytest.raises(llm_client.ModelCredentialNotConfiguredError):
+        asyncio.run(startup_llm.ainvoke("before-configuration"))
+
+    assert asyncio.run(startup_llm.ainvoke("after-configuration")) == (
+        "ready:after-configuration"
+    )
+    assert attempts == 3
+
+
+def test_startup_llm_defers_missing_provider_configuration(monkeypatch) -> None:
+    attempts = 0
+
+    def fake_create_llm(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise llm_client.ModelConfigurationNotAvailableError("no provider")
+
+    monkeypatch.setattr(llm_client, "create_llm", fake_create_llm)
+
+    startup_llm = llm_client.create_startup_llm(streaming=True)
+
+    assert isinstance(startup_llm, llm_client.DeferredChatModel)
+    assert attempts == 1
+    with pytest.raises(llm_client.ModelConfigurationNotAvailableError):
+        asyncio.run(startup_llm.ainvoke("requires-model"))
+    assert attempts == 2

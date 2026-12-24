@@ -22,6 +22,7 @@ def should_skip_section(name: str, values: dict[str, str]) -> bool:
         "extra_tools": "extra_tools",
         "custom_task_context": "custom_append",
         "upstream_summary": "upstream_summary",
+        "global_instructions": "determinflow_md",
     }
     required_key = required_by_section.get(name)
     return bool(required_key and not values.get(required_key, "").strip())

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.extension_api.registrar import OwnedPath
+from src.resources.policy import ResourceReadOnlyError
 from src.resources import ResourceProvenanceStore
 
 from .models import Skill, SkillCategory
@@ -25,11 +26,44 @@ from .storage import BUILTIN_SKILL_OWNER, MARKETPLACE_SKILL_OWNER
 
 logger = logging.getLogger(__name__)
 
+_SKILL_RESOURCE_SUBDIRS = ("scripts", "references", "assets")
+
+
+def _resolve_contained_regular_file(root: Path, file_path: str) -> Path | None:
+    """Resolve a relative regular file without leaving the authorized Skill directory."""
+    if not isinstance(file_path, str) or not file_path or "\x00" in file_path:
+        return None
+    relative = Path(file_path)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    try:
+        resolved_root = root.resolve()
+        resolved = (resolved_root / relative).resolve()
+        if resolved.is_relative_to(resolved_root) and resolved.is_file():
+            return resolved
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _list_contained_resource_paths(root: Path) -> list[str]:
+    """List supported resource directories, excluding files that resolve outside the Skill."""
+    resources: list[str] = []
+    for subdir in _SKILL_RESOURCE_SUBDIRS:
+        start = root / subdir
+        if start.is_symlink() or not start.is_dir():
+            continue
+        for path in start.rglob("*"):
+            relative = str(path.relative_to(root))
+            if _resolve_contained_regular_file(root, relative) is not None:
+                resources.append(relative)
+    return sorted(resources)
+
 
 class SkillManager:
     """
     Skill 管理器 - 实现渐进式披露
-
+    
     负责：
     - 加载和缓存所有 skills
     - 根据 agent 类型筛选适用的 skills
@@ -94,7 +128,7 @@ class SkillManager:
         self._skills: dict[str, Skill] = {}
         self._skills_lock = threading.Lock()
         self._load_all_skills()
-
+        
         # 文件监控器
         self._file_watcher: SkillRuleWatcher | None = None
         self._rules_dir = rules_dir
@@ -109,9 +143,16 @@ class SkillManager:
         skills = self.loader.load_all()
         new_skills = {skill.id: skill for skill in skills}
         logger.info(f"SkillManager 已加载 {len(new_skills)} 个 skills")
+        
+        self.resource_owners = {
+            skill.id: skill.metadata["resource_owner"] for skill in skills
+            if skill.metadata.get("resource_read_only") and skill.metadata.get("resource_owner")
+            and skill.metadata["resource_owner"] not in {BUILTIN_SKILL_OWNER, MARKETPLACE_SKILL_OWNER}
+        }
 
         # 同步配置文件
         if self.config_manager:
+            self.config_manager.resource_owners = self.resource_owners
             skill_ids = list(new_skills.keys())
             self.config_manager.sync_with_directory(
                 skill_ids,
@@ -129,7 +170,13 @@ class SkillManager:
                 configured_priority = self.config_manager.get_priority(skill_id)
                 if configured_priority is not None:
                     skill.priority = configured_priority
-                skill.agent_types = self.config_manager.get_agent_types(skill_id)
+                if skill_id not in self.config_manager.resource_owners or any(
+                    "agent_types" in config for config in (
+                        self.config_manager.get_config(skill_id),
+                        self.config_manager.get_skill_configs().get(skill_id, {}),
+                    )
+                ):
+                    skill.agent_types = self.config_manager.get_agent_types(skill_id)
                 scope_override = self.config_manager.get_scope_override(skill_id)
                 effective_scope = scope_override or skill.scope
                 skill.workflow_only = effective_scope == "workflow"
@@ -149,18 +196,18 @@ class SkillManager:
         self._load_all_skills()
 
         logger.info("Skills 已重新加载")
-
-    def start_file_watcher(self, rules_dir: Path | None = None,
+    
+    def start_file_watcher(self, rules_dir: Path | None = None, 
                            rule_manager: "RuleManager | None" = None,
                            debounce_seconds: float = 1.0) -> bool:
         """
         启动文件监控器
-
+        
         Args:
             rules_dir: rules目录路径（可选）
             rule_manager: RuleManager实例（可选）
             debounce_seconds: 防抖时间（秒）
-
+        
         Returns:
             True 如果启动成功
         """
@@ -168,15 +215,15 @@ class SkillManager:
             # 如果已有监控器，先停止
             if self._file_watcher:
                 self._file_watcher.stop()
-
+            
             # 使用传入的参数或初始化时的参数
             rules_dir = rules_dir or self._rules_dir
             rule_manager = rule_manager or self._rule_manager
-
+            
             if not rules_dir:
                 logger.warning("未提供rules目录，跳过rules监控")
                 return False
-
+            
             # 创建文件监控器
             self._file_watcher = SkillRuleWatcher(
                 skills_dir=self.skills_dir,
@@ -185,35 +232,35 @@ class SkillManager:
                 rules_callback=self._on_rules_changed if rule_manager else lambda: None,
                 debounce_seconds=debounce_seconds
             )
-
+            
             # 启动监控
             success = self._file_watcher.start()
             if success:
                 logger.info("文件监控器已启动")
             return success
-
+            
         except Exception as e:
             logger.error(f"启动文件监控器失败: {e}")
             return False
-
+    
     def stop_file_watcher(self):
         """停止文件监控器"""
         if self._file_watcher:
             self._file_watcher.stop()
             self._file_watcher = None
             logger.info("文件监控器已停止")
-
+    
     def _on_skills_changed(self):
         """skills目录变化时的回调"""
         logger.info("检测到skills目录变化，重新加载...")
         self.reload()
-
+    
     def _on_rules_changed(self):
         """rules目录变化时的回调"""
         logger.info("检测到rules目录变化，重新加载...")
         if self._rule_manager:
             self._rule_manager.reload()
-
+    
     def get_file_watcher_status(self) -> dict:
         """获取文件监控器状态"""
         if self._file_watcher:
@@ -320,15 +367,15 @@ class SkillManager:
     ) -> list[Skill]:
         """
         获取适用于指定 agent 类型的 skills
-
+        
         Args:
-            agent_type: agent 类型（如 "coder", "researcher"）
+            agent_type: agent 类型（如 "subagent"）
             enabled_only: 是否只返回启用的 skills
             auto_inject_only: 是否只返回标记为自动注入的 skills
             workflow_context: 是否为工作流上下文（影响 workflow_only skills 可见性）
             visible_skill_group_ids: None 不限制；空列表不返回任何 skill；
                 非空时只返回属组相交的 skill
-
+        
         Returns:
             按优先级排序的 skill 列表
         """
@@ -338,7 +385,7 @@ class SkillManager:
         ]
         if enabled_only:
             skills = [s for s in skills if s.enabled]
-
+        
         # workflow_only 过滤：仅在 workflow_context=True 时可见
         if not workflow_context:
             skills = [s for s in skills if not s.workflow_only]
@@ -358,10 +405,10 @@ class SkillManager:
                         else ["default"]
                     )
                 ]
-
+        
         if auto_inject_only and self.config_manager:
             skills = [s for s in skills if self.config_manager.should_auto_inject(s.id)]
-
+        
         return sorted(skills, key=lambda s: (-s.priority, s.name))
 
     def build_discovery_section(
@@ -372,14 +419,14 @@ class SkillManager:
     ) -> str:
         """
         构建 Discovery 阶段的 skills 列表（仅 name + description）
-
+        
         这是最轻量级的形式，用于让 agent 知道有哪些 skills 可用。
         预计每个 skill 约 50-100 tokens。
-
+        
         Args:
             agent_type: agent 类型
             workflow_context: 是否为工作流上下文
-
+        
         Returns:
             格式化的 markdown 文本
         """
@@ -391,14 +438,14 @@ class SkillManager:
         )
         if not skills:
             return ""
-
+        
         parts = []
-
+        
         for skill in skills:
             parts.append(f"## {skill.name}")
             parts.append(f"**ID**: `{skill.id}`")
             parts.append(f"**描述**: {skill.description}\n")
-
+        
         return "\n".join(parts)
 
     def build_auto_inject_section(self, skill_ids: list[str]) -> str:
@@ -446,13 +493,13 @@ class SkillManager:
     def build_activation_section(self, skill_ids: list[str]) -> str:
         """
         构建 Activation 阶段的 skills 内容（完整 SKILL.md）
-
+        
         当 agent 决定使用某个 skill 时，加载完整的指令内容。
         建议每个 skill < 5000 tokens（约 500 行）。
-
+        
         Args:
             skill_ids: 要激活的 skill ID 列表
-
+        
         Returns:
             格式化的 markdown 文本，无有效 skill 时返回空字符串
         """
@@ -462,16 +509,16 @@ class SkillManager:
             skill = self._skills.get(skill_id)
             if skill and skill.enabled:
                 active_skills.append(skill)
-
+        
         if not active_skills:
             return ""
-
+        
         parts = ["# Activated Skills\n"]
         for skill in active_skills:
             parts.append(f"## {skill.name} (`{skill.id}`)\n")
             parts.append(skill.content)
             parts.append("\n---\n")
-
+        
         return "\n".join(parts)
 
     def build_skills_section(
@@ -483,7 +530,7 @@ class SkillManager:
     ) -> str:
         """
         为指定 agent 类型构建 skills section 内容
-
+        
         Args:
             agent_type: agent 类型
             mode: 披露模式
@@ -492,7 +539,7 @@ class SkillManager:
                 - "auto_inject": 仅包含标记为自动注入的 skills（完整内容）
             workflow_context: 是否为工作流上下文
             visible_skill_group_ids: Agent 可见技能组；空列表表示不注入
-
+        
         Returns:
             格式化的 markdown 文本
         """
@@ -530,47 +577,76 @@ class SkillManager:
                 visible_skill_group_ids=visible_skill_group_ids,
             )
 
+    def get_visible_skill(
+        self,
+        skill_id: str,
+        agent_type: str,
+        *,
+        workflow_context: bool = False,
+        visible_skill_group_ids: list[str] | None = None,
+    ) -> Skill | None:
+        """返回对指定调用方可见的 skill；不可见时与不存在相同，返回 None。"""
+        for skill in self.list_by_agent_type(
+            agent_type,
+            enabled_only=True,
+            workflow_context=workflow_context,
+            visible_skill_group_ids=visible_skill_group_ids,
+        ):
+            if skill.id == skill_id:
+                return skill
+        return None
+
+    def _skill_root(self, skill_id: str) -> Path | None:
+        skill = self._skills.get(skill_id)
+        if not skill:
+            return None
+        raw_skill_dir = skill.metadata.get("skill_dir")
+        if not isinstance(raw_skill_dir, str) or not raw_skill_dir:
+            return None
+        try:
+            root = Path(raw_skill_dir).resolve()
+        except OSError:
+            return None
+        if not root.is_dir():
+            return None
+        return root
+
+    def list_skill_resource_paths(self, skill_id: str) -> list[str]:
+        """列出 skill 目录内 scripts/references/assets 下的普通文件。
+
+        不遍历符号链接目录，并排除指向目录外的文件链接。
+        """
+        root = self._skill_root(skill_id)
+        if root is None:
+            return []
+        return _list_contained_resource_paths(root)
+
     def get_skill_file(self, skill_id: str, file_path: str) -> str | None:
         """
         获取 skill 目录中的文件内容（Execution 阶段）
-
+        
         用于按需加载 scripts/references/assets 中的文件。
-
+        
         Args:
             skill_id: skill ID
             file_path: 相对于 skill 目录的文件路径（如 "scripts/extract.py"）
-
+        
         Returns:
-            文件内容，如果文件不存在返回 None
+            文件内容，如果文件不存在、越界或经符号链接逃逸则返回 None
         """
         skill = self._skills.get(skill_id)
         if not skill:
             logger.warning(f"Skill 不存在: {skill_id}")
             return None
 
-        raw_skill_dir = skill.metadata.get("skill_dir")
-        if not raw_skill_dir:
-            return None
-        skill_dir = Path(raw_skill_dir)
-        if not skill_dir.exists():
-            logger.warning(f"Skill 目录不存在: {skill_dir}")
+        root = self._skill_root(skill_id)
+        if root is None:
+            logger.warning(f"Skill 目录不存在: {skill_id}")
             return None
 
-        file_full_path = skill_dir / file_path
-
-        # 安全检查：确保文件在 skill 目录内
-        try:
-            file_full_path = file_full_path.resolve()
-            skill_dir = skill_dir.resolve()
-            if not file_full_path.is_relative_to(skill_dir):
-                logger.error(f"安全错误：文件路径超出 skill 目录: {file_path}")
-                return None
-        except Exception as e:
-            logger.error(f"路径解析错误: {e}")
-            return None
-
-        if not file_full_path.exists():
-            logger.warning(f"文件不存在: {file_full_path}")
+        file_full_path = _resolve_contained_regular_file(root, file_path)
+        if file_full_path is None:
+            logger.warning(f"Skill 资源不可读: {skill_id} {file_path}")
             return None
 
         try:
@@ -582,10 +658,10 @@ class SkillManager:
     def get_skills_summary(self, agent_type: str | None = None) -> list[dict]:
         """
         获取 skills 摘要信息（用于 API 和前端展示）
-
+        
         Args:
             agent_type: 可选，筛选适用于指定 agent 类型的 skills
-
+        
         Returns:
             skill 摘要列表
         """
@@ -593,7 +669,7 @@ class SkillManager:
             skills = self.list_by_agent_type(agent_type, enabled_only=False)
         else:
             skills = self.list_all(enabled_only=False)
-
+        
         result = []
         for s in skills:
             summary = {
@@ -630,7 +706,7 @@ class SkillManager:
                     False,
                 ),
             }
-
+            
             # 添加配置信息
             if self.config_manager:
                 summary["auto_inject"] = self.config_manager.should_auto_inject(s.id)
@@ -643,9 +719,9 @@ class SkillManager:
             else:
                 summary["auto_inject"] = False
                 summary["group_ids"] = []
-
+            
             result.append(summary)
-
+        
         return result
 
     @staticmethod
@@ -681,6 +757,7 @@ class SkillManager:
     def create_skill(self, skill_data: dict) -> Skill:
         """创建新 skill"""
         skill = Skill.from_dict(skill_data)
+        self._assert_plugin_writable(skill.id, skill_data, operation="create")
         self.loader.save_skill(skill)
         if self.config_manager:
             self.config_manager.sync_with_directory(
@@ -703,8 +780,18 @@ class SkillManager:
         "agent_types", "tags",
     })
 
+    def _assert_plugin_writable(self, skill_id, fields=(), *, operation="update"):
+        if self.config_manager:
+            self.config_manager.assert_writable("skills", skill_id, fields, operation=operation)
+        skill = self._skills.get(skill_id)
+        owner = skill.metadata.get("resource_owner") if skill else None
+        provenance = skill.metadata.get("provenance", {}) if skill else {}
+        if provenance.get("source", {}).get("kind") == "plugin":
+            raise ResourceReadOnlyError("skills", "skills", skill_id, owner, fields, operation)
+
     def update_skill(self, skill_id: str, updates: dict) -> Skill | None:
         """更新 skill"""
+        self._assert_plugin_writable(skill_id, updates)
         skill = self._skills.get(skill_id)
         if not skill:
             logger.warning(f"Skill 不存在: {skill_id}")
@@ -741,6 +828,7 @@ class SkillManager:
 
     def delete_skill(self, skill_id: str) -> bool:
         """删除 skill"""
+        self._assert_plugin_writable(skill_id, operation="delete")
         skill = self._skills.get(skill_id)
         if not skill:
             logger.warning(f"Skill 不存在: {skill_id}")
@@ -785,7 +873,7 @@ class SkillManager:
         skill = self._skills.get(skill_id)
         if not skill:
             return False
-
+        self._assert_plugin_writable(skill_id, ["enabled"])
         if self.config_manager and not self.config_manager.set_enabled(skill_id, enabled):
             return False
         skill.enabled = enabled
@@ -796,12 +884,12 @@ class SkillManager:
         """获取统计信息"""
         all_skills = list(self._skills.values())
         enabled_count = sum(1 for s in all_skills if s.enabled)
-
+        
         by_category: dict[str, int] = {}
         for skill in all_skills:
             category = self._category_value(skill)
             by_category[category] = by_category.get(category, 0) + 1
-
+        
         return {
             "total": len(all_skills),
             "enabled": enabled_count,

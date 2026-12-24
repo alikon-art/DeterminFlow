@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "determinflow"
-version = "0.1.0"
-description = "Deterministic workflow runtime for production AI systems"
+version = "2.0.0"
+description = "A recoverable and auditable AI workflow runtime"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "AGPL-3.0-only"
+license = "LicenseRef-Sustainable-Use-1.0"
 license-files = ["LICENSE"]
 keywords = ["ai", "workflow", "llm", "agent", "automation"]
 classifiers = [
@@ -23,6 +23,8 @@ dependencies = [
   "python-dotenv==1.2.2",
   "rich==15.0.0",
   "langgraph==1.2.8",
+  "langgraph-checkpoint-sqlite==3.1.1",
+  "aiosqlite==0.22.1",
   "langchain-core==1.4.8",
   "langchain-anthropic==1.4.1",
   "langchain-openai==1.3.3",
@@ -31,15 +33,18 @@ dependencies = [
   "websockets==15.0.1",
   "watchdog==6.0.0",
   "croniter==6.2.3",
+  "tzdata==2026.3",
   "aiofiles==25.1.0",
-  "gunicorn==26.0.0",
   "httpx==0.28.1",
   "cryptography==49.0.0",
+  "tiktoken==0.13.0",
+  "pyte==0.8.2",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest==9.1.1",
+  "pytest-xdist==3.8.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -47,8 +52,18 @@ where = ["."]
 include = ["src*"]
 
 [tool.setuptools.package-data]
-"*" = ["*.toml", "*.json", "*.md", "*.sql", "*.tsx", "*.sh"]
+"*" = ["*.toml", "*.json", "*.md", "*.sql", "*.sh", "*.tiktoken"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+  "fast: reviewed quick local tests (opt-in selection; defaults remain full)",
+  "integration: local component and storage integration tests",
+  "e2e: complete local process/subprocess paths using fake models",
+  "slow: tests with a documented runtime above five seconds, selected at merge tier or higher",
+  "serial: shared local resources; run separately without xdist workers",
+  "release: release, packaging and recovery contracts (also in default full)",
+  "storage: conservative checkpoint/session/workflow storage-related pool",
+  "mode_matrix: requires outer off/SQLite checkpoint mode repetition",
+]

@@ -12,19 +12,6 @@ EXTENSION_API_VERSION = "1"
 
 
 @dataclass(frozen=True)
-class ExtensionProcess:
-    """A child process declared by an extension manifest."""
-
-    process_id: str
-    command: tuple[str, ...]
-    working_directory: str = "."
-    environment: dict[str, str] = field(default_factory=dict)
-    healthcheck_url: str = ""
-    start_timeout_seconds: float = 30.0
-    stop_timeout_seconds: float = 10.0
-
-
-@dataclass(frozen=True)
 class ExtensionPage:
     """A lightweight static management page bundled with an extension."""
 
@@ -62,7 +49,6 @@ class ExtensionManifest:
     settings_schema: str = ""
     page: ExtensionPage | None = None
     header_status: ExtensionHeaderStatus | None = None
-    processes: tuple[ExtensionProcess, ...] = ()
     settings_title: str = ""
     settings_description: str = ""
     settings_order: int | None = None
@@ -78,11 +64,14 @@ class CoreRuntime:
     workflow_runtime: WorkflowRuntime
     tool_registry: Any
     event_publisher: Any
-    session_runtime: Any = None
     services: dict[str, Any] = field(default_factory=dict)
     resource_owner: str = ""
     resource_dependencies: tuple[str, ...] = ()
     resource_resolver: Any = None
+
+    @property
+    def session_runtime(self) -> Any:
+        raise RuntimeError("社区版不提供这项扩展面：产品助手会话（runtime.session_runtime）")
 
     def get_service(self, name: str, default: Any = None) -> Any:
         return self.services.get(name, default)
@@ -157,10 +146,3 @@ class PromptContextProvider(Protocol):
 @runtime_checkable
 class SessionLifecycleHook(Protocol):
     async def on_session_end(self, session: Any) -> None: ...
-
-
-@runtime_checkable
-class MemoryScopeAuthorizer(Protocol):
-    """Trusted owner callback that re-checks a persisted memory library scope."""
-
-    async def authorize(self, *, external_ref: str, memory_scope: str) -> bool: ...

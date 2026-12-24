@@ -6,7 +6,10 @@ import pytest
 
 import src.agent.session as session_module
 from src.agent.session import AgentSession, _persistence_manager
-from src.workflow.execution_loop import WorkflowLoopMixin
+from src.workflow.execution_loop import (
+    MAX_COLLECTION_LOOP_ITERATIONS,
+    WorkflowLoopMixin,
+)
 from src.workflow.runtime_models import NodeExecutionState
 
 
@@ -20,6 +23,7 @@ def test_loop_iteration_snapshots_and_resets_rejection_budget():
         rejection_history=[{"retry_index": 1, "reason": "schema mismatch"}],
         output_repair_count=1,
         output_repair_history=[{"repair_index": 1, "resolution": "passed"}],
+        output_retry_context={"attempt": 1, "text": "old candidate", "reason": "invalid"},
     )
     mixin = WorkflowLoopMixin()
 
@@ -53,6 +57,7 @@ def test_loop_iteration_snapshots_and_resets_rejection_budget():
     assert state.rejection_history == []
     assert state.output_repair_count == 0
     assert state.output_repair_history == []
+    assert state.output_retry_context == {}
 
 
 def test_loop_session_cleanup_waits_for_save_and_detaches_both_registries(
@@ -84,7 +89,6 @@ def test_loop_session_cleanup_waits_for_save_and_detaches_both_registries(
 
         sub_task = asyncio.create_task(finish_sub_session())
         mixin._session_manager = SimpleNamespace(
-            main_session_id="main",
             sessions={"main": main_session, "previous": previous_session},
             _sub_tasks={"previous": sub_task},
         )
@@ -148,7 +152,6 @@ def test_loop_session_cleanup_save_failure_preserves_dirty_and_registries():
 
         sub_task = asyncio.create_task(completed_sub_task())
         mixin._session_manager = SimpleNamespace(
-            main_session_id="main",
             sessions={"previous-failed": previous_session},
             _sub_tasks={"previous-failed": sub_task},
         )
@@ -216,7 +219,9 @@ def test_loop_gateway_rejects_oversized_sequence_without_truncation():
     )
     task = SimpleNamespace(
         task_id="task",
-        parameter_values={"jobs": json.dumps(list(range(101)))},
+        parameter_values={
+            "jobs": json.dumps(list(range(MAX_COLLECTION_LOOP_ITERATIONS + 1))),
+        },
         node_states={},
     )
     step = {
@@ -236,9 +241,73 @@ def test_loop_gateway_rejects_oversized_sequence_without_truncation():
             "",
             None,
             False,
-            SimpleNamespace(),
         )
     )
 
     assert result == "failed"
     assert task.node_states == {}
+
+
+def test_loop_gateway_executes_sequence_at_collection_limit():
+    mixin = WorkflowLoopMixin()
+    body_calls = 0
+
+    async def save_task_state(_workflow_id, _task):
+        return None
+
+    async def reset_node_for_loop_iteration(_state, _iteration):
+        return None
+
+    async def execute_loop_body(**_kwargs):
+        nonlocal body_calls
+        body_calls += 1
+        return "completed"
+
+    def push_wf_task_update(_workflow_id, _task):
+        return None
+
+    mixin._save_task_state = save_task_state
+    mixin._reset_node_for_loop_iteration = reset_node_for_loop_iteration
+    mixin._execute_loop_body = execute_loop_body
+    mixin._push_wf_task_update = push_wf_task_update
+
+    definition = SimpleNamespace(
+        workflow_id="wf",
+        edges=[
+            SimpleNamespace(
+                source="gateway",
+                target="agent",
+                condition={"expression": "for item in jobs"},
+            )
+        ],
+        get_node=lambda _node_id: None,
+    )
+    task = SimpleNamespace(
+        task_id="task",
+        parameter_values={
+            "jobs": json.dumps(list(range(MAX_COLLECTION_LOOP_ITERATIONS))),
+        },
+        node_states={},
+    )
+    step = {
+        "loop_body_nodes": ["agent"],
+        "exit_target": "done",
+        "continue_target": "agent",
+        "gateway_id": "gateway",
+    }
+
+    result = asyncio.run(
+        mixin._execute_loop_gateway(
+            definition,
+            task,
+            step,
+            set(),
+            None,
+            "",
+            None,
+            False,
+        )
+    )
+
+    assert result != "failed"
+    assert body_calls == MAX_COLLECTION_LOOP_ITERATIONS

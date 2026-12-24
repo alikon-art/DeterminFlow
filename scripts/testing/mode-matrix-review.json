@@ -1,0 +1,823 @@
+{
+  "schema_version": 1,
+  "scope": "Additional merge checkpoint-mode passes only. Default pytest/all and release retain all cases. Changed or unreviewed tests receive conservative selection.",
+  "once": [
+    {
+      "path": "tests/scripts/test_cleanup_disk.py",
+      "sha256": "f73751a108212fd63306405cd5ad77f2e8099de84fe2be1ccd402905d58231a6",
+      "reason": "Temporary CLI fixtures with fake Docker/runtime/backup adapters; no Session/native saver execution."
+    },
+    {
+      "path": "tests/scripts/test_cleanup_runtime_data.py",
+      "sha256": "6154bb9b7958edc4da1ec365da1a2385725a625ebe0fd5529677502656ccd7ee",
+      "reason": "Temporary CLI fixtures with fake Docker/runtime/backup adapters; no Session/native saver execution."
+    },
+    {
+      "path": "tests/test_account_profile.py",
+      "sha256": "0d1bcf53ec8dabb236b14aa21e8e2518d8b7620a6353318bd95a0f286253a620",
+      "reason": "Account/marketplace requests use fake portal/desktop services and temporary account files, not Session checkpoints."
+    },
+    {
+      "path": "tests/test_checkpoint_branch_access.py",
+      "sha256": "7b1bce1efc9e85f4aa791e980ed6f26f776408fffbb03bbf99713ff7456465fd",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_branch_web.py",
+      "sha256": "f71feacab4afe9330a455f112ad037d1399f324215eb3f773d7455984bf7a050",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_cron_and_standalone.py",
+      "sha256": "2f4655b4c2a364f597dacbeefefcc2f90e4db4ca5a43d79415de99429afb98e3",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_cron_final_reply.py",
+      "sha256": "d44ffab3a748778add23adc49b4dbdc518213b6df3b986a67beacea424ef1bbd",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_cron_result_receipts.py",
+      "sha256": "c282df6e5792890aafa08521615fe2d3e045fe50e658f6965340cee49bc6f855",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_failed_tasks.py",
+      "sha256": "873bdcc08e63bb71a6b10b3c50413c1cf6511510e6a703d42b67f209f00edadd",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_initiator_recipients.py",
+      "sha256": "b1a563fb65b6a2ac05217403c5648fa6fb2bab9a313f5c73002c42968a47dec3",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_input_boundary.py",
+      "sha256": "e192c3add99142fc01651cf04b772a025b0c9b465cb2a8745a7e1e880b7d1b00",
+      "reason": "Recursion-budget cases use an in-memory graph saver. Remaining cold input cases explicitly configure/inject their backend and cover SQLite in the off pass."
+    },
+    {
+      "path": "tests/test_checkpoint_input_receipt_crash.py",
+      "sha256": "f60db8dfbdf3d49e8c51d73b8a8d42fd0f91cba706a8a72e22da22e203e43d2d",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_input_receipt_owner.py",
+      "sha256": "293cd3f4d683bfaa8d5d10c1cd61fcb4085d272c6c0839b8f0958f9cdec707da",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_input_receipt_retry.py",
+      "sha256": "17b91405a128af77a647ebb6ba23cc6725e46d6fca9b00930a7351c9b7ad53d7",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_input_receipt_startup.py",
+      "sha256": "e4f4f3e80ef38b02530bac563483d45389dca393d1d6dc11e568db3341510e75",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_recovery_entrypoints.py",
+      "sha256": "da5d9033079ed5ad0ff3472b272c7178a45b864c536be3169b022395f8a61429",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_recursion_budget.py",
+      "sha256": "879bac7263c66d98f07d392b9e7152e28b31efacaac2e9cefce908a9f973bf56",
+      "reason": "Graph parity and join cases use an in-memory saver. Session cases configure their own SQLite savers and explicitly exercise enabled/disabled behavior."
+    },
+    {
+      "path": "tests/test_checkpoint_release_probe.py",
+      "sha256": "8e4abe31215805ecd583c277aec88dfc546b6ad897d68937f03baee1155fc810",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_checkpoint_release_secret.py",
+      "sha256": "c2e90d56989acad4fda29193bf620d7ad96a437613eeec73e3f8a7a89f14a993",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_checkpoint_scopes.py",
+      "sha256": "a513d761fb24e14a64ae731489496a4172676f2c75b25aa14a50235ed5ee6594",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_stop_execution.py",
+      "sha256": "df1a2a4e810ac22cd8e2501a5937219a51d3bcbec205867c6634176cb4022f6c",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_stop_owners.py",
+      "sha256": "58e9e4d02c876bd527001779b4fb0db0e096b61514784167adf0b0a2bf10ac69",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_stop_web.py",
+      "sha256": "33be8cd59782eea5651de3c57c8544cf3f7710923ba120027c7f782795bf20e2",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_stop_workflow_cron.py",
+      "sha256": "b54bbeae3d1ae59b0188c0a3e54afa1327a8325c09bfc9bc82dda2b23daae9b4",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_subprocess_siblings.py",
+      "sha256": "f5b81c13bc1991b5fb41307d478d654c9aa879467865e31c73a2eb0b14387bae",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_tool_resume.py",
+      "sha256": "3d5569320116805e11f0511953770b2d7cba4b6c3fa997f718a3d97b94e9b96b",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_turn_lifecycle.py",
+      "sha256": "c252a440804b09be5f2c62e88f60b68ffc554c20703923f2cd0514fdc3d153c4",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_usage_metadata.py",
+      "sha256": "3e8f862ab901d9606b4538999d6dc0cff6b7869fc605cf714d07a0508a1479f6",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_checkpoint_workflow_failure.py",
+      "sha256": "36408a44d030385205fe39c31ad97edce94521039eb72f91d6e696c514db5734",
+      "reason": "Inline scenarios inject a SQLite saver."
+    },
+    {
+      "path": "tests/test_cli_agent_provider.py",
+      "sha256": "86e8b8b1ce1ad75029446d5ca66cb77ef321a48f1bc64ca2197625d45ae483ab",
+      "reason": "2026-12-03 review: provider schema, model rejection, executable discovery and declared fake probes use explicit temporary configuration; no Session checkpoints."
+    },
+    {
+      "path": "tests/test_cli_provider_status_api.py",
+      "sha256": "e772ed65a281223f4f72dc03c2d2897d0b66b4038aca0848b56e872a9bcb87f9",
+      "reason": "2026-12-03 review: provider HTTP contracts use temporary ModelManager JSON and AsyncMock inspect/probe callbacks; do not construct or run Session graphs."
+    },
+    {
+      "path": "tests/test_compression_pipeline.py",
+      "sha256": "ca5893aca1f3d51989179715029eb36653f62cdd047a740d1e73c7fdbcc551c2",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_config_sync_writes.py",
+      "sha256": "2f1a6968bc78203abf263374c0b3e02f831b0da61cb4775b17a57b037846e474",
+      "reason": "Atomic resource configuration writes to temporary JSON, independent of Session checkpoints."
+    },
+    {
+      "path": "tests/test_content_safety_diagnostic_protocol.py",
+      "sha256": "37210688d89b0ba95577e8c6c498a480482cbea4382bbe94747007bce56c0ebf",
+      "reason": "Injected WebSocket broadcaster/bus diagnostic protocol, no Session graph."
+    },
+    {
+      "path": "tests/test_core_account.py",
+      "sha256": "b58f83883784dd078e9064bb4049100ea820168524dbd0d08ff106a05d5f6d09",
+      "reason": "Account/marketplace requests use fake portal/desktop services and temporary account files, not Session checkpoints."
+    },
+    {
+      "path": "tests/test_core_default_resources.py",
+      "sha256": "e7219556dd9f43c7a2ee730fadfa1bb04a2623f8c502866da5d5ae18dffeac49",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_cron_final_reply.py",
+      "sha256": "478e754a06d730fe388c03327ac93ddaf2157742a13a28afb4ea2aec05b95ba5",
+      "reason": "Real sub-task cases explicitly force SESSION_CHECKPOINT_ENABLED=False; native Cron counterparts are separate tests."
+    },
+    {
+      "path": "tests/test_database_connections.py",
+      "sha256": "b2335bc7e4de6c0136f1f490baabd8ac29e907764ecada764cdeaaaa63db4d75",
+      "reason": "ConnectionBudget and explicit database/checkpoint settings inputs; the live PG scenario sets its own settings/schema."
+    },
+    {
+      "path": "tests/test_database_settings.py",
+      "sha256": "d9ce96ba01f656aec09b4b77066619a311a574faea5a15e227d9d944e9182e17",
+      "reason": "Explicit environment dictionaries/DatabaseSettings and injected checkpoint settings; backend validation is parameterized internally."
+    },
+    {
+      "path": "tests/test_desktop_packaging.py",
+      "sha256": "3e3edeecd580a1b6eb8256f88a64f027ce54f6b72f11b5f4004c53a55c351ef1",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_execution_budget_reentrancy.py",
+      "sha256": "a018e8f1d82ffeeb451a699ccf35358e153effdeb651df56437fafbd898562ed",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_execution_budget_runtime_regressions.py",
+      "sha256": "d631a169548faa3a53c57b2892a4f77bcb377c3c7b6b5d0003c48331c4539f14",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_execution_budget_safety.py",
+      "sha256": "8dc76ca3c67c61799405fd2788756f8fe6f7ce61f9367546ac3270bb627d7ad0",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_extension_contracts.py",
+      "sha256": "e692606c9026e59848901b71c90d37bd9593d6f1b8898633ba2ece80643089f4",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_extension_host_lifecycle.py",
+      "sha256": "06520bfdfff42712370301fb50dfb7c79961b96894d23cc99b00c1d5b732c9aa",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_extension_host_manifest.py",
+      "sha256": "44f68fac13c8e555a0d3a46937a4f15a24bfbaac1dc7b4f9c69dd0610f7a4525",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_extension_host_resources.py",
+      "sha256": "20e26f1e9daf2edb56df77ef6b7561aa995f310132c086067fdac01d1b07eafa",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_extension_resource_ids.py",
+      "sha256": "922ada82b113800d45618e03a6ae4805385b838212898bacf81ddde22da74ad9",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_extension_workflow_cache.py",
+      "sha256": "58b777a6cf33bfeee2730e0e1bb61b38fd41ec580f2fb5294064ba334a7f4bbd",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_joint_activation_hold.py",
+      "sha256": "8013772f17a2c562a0d253736f258c1b2c08ccb2497401480a259eabeebf1bec",
+      "reason": "2026-12-03 review: activation/admission shell contracts use temporary release JSON, fake SSH/Docker and recorded migration adapters; no Session checkpoint runtime."
+    },
+    {
+      "path": "tests/test_llm_stream_finalization.py",
+      "sha256": "a37780e0404ebeb2eed59ecfcb0b9987d9239c63f1031d5caeb191c7c42f4de1",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_marketplace_authoring.py",
+      "sha256": "322d82edbc695402fe244acaa088f95ce0e4744501024ceeb9522427b920513b",
+      "reason": "Account/marketplace requests use fake portal/desktop services and temporary account files, not Session checkpoints."
+    },
+    {
+      "path": "tests/test_marketplace_catalog.py",
+      "sha256": "e6ab8ff3942745eadcd40053ccb36105e37ad1954c4a49db7fb6d55e0cc01484",
+      "reason": "Account/marketplace requests use fake portal/desktop services and temporary account files, not Session checkpoints."
+    },
+    {
+      "path": "tests/test_marketplace_sessions.py",
+      "sha256": "0ba0e88560d54e444935fe74cf2abcea6c22a520bbc779f62ac2c2b9200cfb1c",
+      "reason": "Account/marketplace requests use fake portal/desktop services and temporary account files, not Session checkpoints."
+    },
+    {
+      "path": "tests/test_marketplace_update.py",
+      "sha256": "2fc79fb0ffe68f8b6dadd5a033a3c546adac375d0505f1509a41333532317868",
+      "reason": "Account/marketplace requests use fake portal/desktop services and temporary account files, not Session checkpoints."
+    },
+    {
+      "path": "tests/test_model_call_metering.py",
+      "sha256": "1e77c1a04f561e74360ef8524cddbb7b793457f29108b9acdff7817ec34ea11c",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_call_metering_http.py",
+      "sha256": "7fa7fb7fc8831fb2053eda333ec81caab5b1b2c965d1f59df8d328b717db1034",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_configuration.py",
+      "sha256": "4be14c68b8423311adff6f12f825046b83038227e62eed64badd380230f40013",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_invocation_timeout.py",
+      "sha256": "cc3e503df1d5e6585a222821e43dcb494ea77e66608aae625891449240ace6d6",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_invocation_timeout_http.py",
+      "sha256": "af9857e5b43940ca3ecc913729ab59c8868ce9e2cc3de94c233662238fcc6981",
+      "reason": "Provider timeout scenarios own scripted loopback listeners and SDK clients; no native Session checkpoint execution."
+    },
+    {
+      "path": "tests/test_model_output_integrity.py",
+      "sha256": "8f3f43465cd427f812b582e4fe8f1a732dc2e0c70c67720aa387ba5c00159028",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_provider_discovery.py",
+      "sha256": "9c7ed432408b10f39ddf31fb3f076d9665f6e8431fa422e2970e08a496679eeb",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_provider_management.py",
+      "sha256": "e4086b452c3e8042fa02782ec3f4bd61dc5458252b42ddd5f82ae72e9131707d",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_model_provider_probe.py",
+      "sha256": "2c31b11d1254fa5eebb3321fce2be9b9afc650b3c3a64376ae287de8bc08fe3e",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_moderation_recovery.py",
+      "sha256": "75b396990b382104ecbe4a230dc83377f1febc8cf39579a683bd131f29a118a0",
+      "reason": "_stub_session_services explicitly disables checkpoint for legacy scenarios; native mode counterparts stay in the matrix."
+    },
+    {
+      "path": "tests/test_moderation_restart.py",
+      "sha256": "e7bc6aa80f3ba7b7bdcadd91f2934e5ab405f6a44aeed0120929c224b4f75e16",
+      "reason": "Persisted workflow recovery data/status transformations, no running model or native saver."
+    },
+    {
+      "path": "tests/test_plugin_config.py",
+      "sha256": "5c1f2df45c45944a073ca4195766fd06dce14cbfdc9b1b4876335bb25896f729",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_plugin_file_resources.py",
+      "sha256": "2889132617b66e98b9c9ed7fb308c774977e8f638968f4b4ff1873336cde45f8",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_plugin_host_integration.py",
+      "sha256": "9e7fb08124cc50db87435986685576c77e182ef2abc0703e4b12b356fe61e9f6",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_plugin_preflight_resources.py",
+      "sha256": "4ecceba6b0928e5fdebe06eb9f4734faa394cb80d179da606bb3528ceb851e6b",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_plugin_resource_namespace.py",
+      "sha256": "d3eaf87c1f5b44355d9fc7e69d575480ece4f4d9090a511c78c8cc03fa592b3a",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_plugin_routes.py",
+      "sha256": "fabf028e13d9e4ff988211ffa4ea343462cacd9f9a2c48d5af09db75642f6427",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_plugin_source_catalog.py",
+      "sha256": "572a25c2aca5fdd5cfe8fbc2c5b4aa74e743178c8fd85bf847bce93f3a764be8",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_production_component_recovery.py",
+      "sha256": "47a262521447a1cd1ff762b633d9470ac1d861de916f0ddfbdb85960cb3a43fa",
+      "reason": "2026-12-03 review: recovery CLI validates temporary tar archives, manifests, permissions and file retention with synthetic Docker metadata; no database or Session execution."
+    },
+    {
+      "path": "tests/test_production_image_archive_identity.py",
+      "sha256": "4d10fdcae2f887063bb8857f1b8b3b6c6fab05accf8497ba36fe8a4f7fdaa749",
+      "reason": "2026-12-03 review: archive digest/platform validation and remote prepare use synthetic archives, plugin fixtures and fake Docker/probes; no checkpoint backend execution."
+    },
+    {
+      "path": "tests/test_production_operator_input_validation.py",
+      "sha256": "e9d581f39e376731c15eb52fa49de3df97669038e96c772f05c556a41a340677",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_production_recovery_drain_operator.py",
+      "sha256": "8b50126ad1ab3461741bb979a7b449dafbf640bb07d1f1d49f7d4ddb2a8df240",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_production_recovery_point_host.py",
+      "sha256": "7207926ad4aafdffb655d35d97afc3dc30636b126789a5d0bf4d3fb3edb9520e",
+      "reason": "2026-12-03 review: recovery-point shell uses a fake Docker executable and temporary file trees, including explicit service names; no database or Session runtime."
+    },
+    {
+      "path": "tests/test_production_release_assets_activation.py",
+      "sha256": "79b4c632feea19c069b1c32f30ae59a774eb3c868456998257338543eb25ff4e",
+      "reason": "2026-12-03 review: release/source/configuration contracts use temporary files, explicit compose values and fake adapters; no native Session checkpoint runtime."
+    },
+    {
+      "path": "tests/test_production_release_assets_runtime.py",
+      "sha256": "7b2a6b0e56e4797448460a37d2ab0fd073846de1ea219de2db83be1b73aeabb9",
+      "reason": "2026-12-03 review: release/source/configuration contracts use temporary files, explicit compose values and fake adapters; no native Session checkpoint runtime."
+    },
+    {
+      "path": "tests/test_production_release_assets_source.py",
+      "sha256": "9e0672c15fbbedd43ec44944013906547c4ce6f3baa7f034ad7c8b2ea240deb1",
+      "reason": "2026-12-03 review: release/source/configuration contracts use temporary files, explicit compose values and fake adapters; no native Session checkpoint runtime."
+    },
+    {
+      "path": "tests/test_production_release_builder.py",
+      "sha256": "8ef6f2b9e7a854562c718a77aa5aab27a4a593e13297e6b12f0cdbd821b4b18d",
+      "reason": "2026-12-03 review: packaging/archive contracts use synthetic Git/plugin trees, fake Docker builds and explicit schema/probe fixtures; no native Session or checkpoint database."
+    },
+    {
+      "path": "tests/test_prompt_section_order.py",
+      "sha256": "3605c7848aa85980958791656be800aa9d0a17027245a49dac85631289f461bc",
+      "reason": "2026-12-03 review: prompt sorting/read/write HTTP contracts use temporary JSON and an in-memory store; no Session or native saver execution."
+    },
+    {
+      "path": "tests/test_provider_errors.py",
+      "sha256": "d6429e6043cc3bb38a16946d0f395e8b2f025cc56b4bfb52d60cadcf8c695071",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_release_activity.py",
+      "sha256": "5e32cffdaece023704cc49e84617debec07009cb4cb5f539dd36d16f2630c22c",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_release_compose_generation.py",
+      "sha256": "14ddfc6c3a6b4b48515f5266fdad87da379d439897f5a5fd61e387a04776e3b2",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_resource_mentions.py",
+      "sha256": "8cb3301acafe771e90ba4b1c1431e6151aaa714a91c40aab2dd3276913503722",
+      "reason": "The Session injection scenario explicitly disables checkpoint; other cases only parse/resolve resource references."
+    },
+    {
+      "path": "tests/test_responses_parameters.py",
+      "sha256": "1149ecced86467b8168a0d076c246003f8520789e2e0759fb038598fbe726ac5",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_roundtable_stream_recovery.py",
+      "sha256": "3226ad9dfcaafaeec5ced00ac32bf09a43676bbf98c1177fdcdf58aafc4fd092",
+      "reason": "RoundtableSession draft/history and pause persistence use separate temporary roundtable files."
+    },
+    {
+      "path": "tests/test_session_catalog_hydration.py",
+      "sha256": "1f81e66aa6e01978e909bc57c86dea0aeaedcc8d65abb8959f6650cfe3a425cc",
+      "reason": "Startup hydration injects an index store from the shared SQLite database fixture. Fallback cases explicitly disable the index."
+    },
+    {
+      "path": "tests/test_session_checkpoint.py",
+      "sha256": "cca604da8cd98ec929cd89e669bcf6e0d9e347a76e195ea2e3321e4b29a79d82",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass. Consolidated cases retain explicit backend injection or isolated file/fake-adapter fixtures; reviewed during 2026-11-05 integration."
+    },
+    {
+      "path": "tests/test_session_checkpoint_storage.py",
+      "sha256": "32b9b75ed4756e396eaf733fb801ea78d435c0f5946a21e3fe3cbec58a95ba1a",
+      "reason": "Explicit settings dictionaries; _child_env clears ambient checkpoint keys and each native scenario injects its own settings."
+    },
+    {
+      "path": "tests/test_session_final_detach.py",
+      "sha256": "80a0b0c7bdd6d958ab0f0320885fd09bdec09d38be62ead3b40c148bde4235ba",
+      "reason": "Injected save/flush Events and temporary JSON paths exercise final-save ownership without Session invocation."
+    },
+    {
+      "path": "tests/test_session_index_batch.py",
+      "sha256": "a6935b6d64aaf5713fd77861b137bbe1ab5ca2d26d762246816cab63c7844e54",
+      "reason": "Explicit DatabaseSettings/backend fixtures, injected SQL stores, or offline namespace/source fixtures own index configuration."
+    },
+    {
+      "path": "tests/test_session_index_hooks.py",
+      "sha256": "c98183004bdcf454363b57c23dbf3afd40fc6be75bf4650efbe4f434caeed41d",
+      "reason": "injected_store replaces the index with FakeStore; JSON save/flush hooks never invoke a model or native checkpointer."
+    },
+    {
+      "path": "tests/test_session_index_integration.py",
+      "sha256": "afccf33f6727f88b78ff4ab421e315d6266a28c2c0695fa38a308a14107d74d9",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_session_index_pending.py",
+      "sha256": "82e5881e5957bdf1a8818840734345b34e1ace1013a9d1a92623797efff0d5b0",
+      "reason": "Explicit DatabaseSettings/backend fixtures, injected SQL stores, or offline namespace/source fixtures own index configuration."
+    },
+    {
+      "path": "tests/test_session_index_persistence.py",
+      "sha256": "6f9f8c2a71af35019a9913760ef402507faf9079af6847cbdd782e4ef36b9f2c",
+      "reason": "Explicit DatabaseSettings/backend fixtures, injected SQL stores, or offline namespace/source fixtures own index configuration."
+    },
+    {
+      "path": "tests/test_session_index_prune.py",
+      "sha256": "3f99dfe55986fd935cd9a273fffe1aa1f1f6687069256d5270b5e29d728e3a8b",
+      "reason": "Offline prune-missing cases reuse the backend-parametrized `database`/`store` fixtures of test_session_index_store on an injected store and temporary data root; no Session or native saver execution. Backend coverage is owned inside the file, so the outer checkpoint-mode matrix would only repeat it."
+    },
+    {
+      "path": "tests/test_session_index_release_tools.py",
+      "sha256": "93d420b3ceecbcda35ac3ac01eb1f9e1845eb5b866521d6455c8481dd1598a1d",
+      "reason": "Explicit DatabaseSettings/backend fixtures, injected SQL stores, or offline namespace/source fixtures own index configuration."
+    },
+    {
+      "path": "tests/test_session_index_store.py",
+      "sha256": "5f06ec59790a5374dc8c8c9a154579bd8138fce73ad95a152d7f2030caa4e6fd",
+      "reason": "The explicit backend fixture owns SQLite coverage for both rollback and commit cases. Input validation uses a store that must not open a database."
+    },
+    {
+      "path": "tests/test_session_runtime_registry.py",
+      "sha256": "5edd857a184e421c1612ac7b1af0791b8750e88c28fba3d74cc589684778a6a6",
+      "reason": "2026-12-03 review: runtime registration/capability/admission contracts use in-memory declarations and a NeverStarted adapter; never execute a Session turn."
+    },
+    {
+      "path": "tests/test_session_save_safety.py",
+      "sha256": "dbc580723eb1c037e9aa49a2ed5cac1b3454aa50bf882217238a44120abb89ad",
+      "reason": "Generic JSON save/detach/identity tests inject persistence and never enter native Session execution. Consolidated cases retain explicit backend injection or isolated file/fake-adapter fixtures; reviewed during 2026-11-05 integration. 2026-12-01: added the null legacy main_session_id assertion on status events; still injected persistence only."
+    },
+    {
+      "path": "tests/test_skill_marketplace.py",
+      "sha256": "119a698a1fd69596364b54ad5c49022ef98306f8051ecf2e47b87a733950716c",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_skill_metadata.py",
+      "sha256": "b1a5a4fa08cb97061ce6a6497d5b21cdba382e4e5f2c07ed7c5ff1344048f284",
+      "reason": "Host/registry/resource/visibility fixtures use injected services/metadata and never run an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_snapshot_release_activity.py",
+      "sha256": "4da83d6ea58fadfaade4f79b3e737dfe24ca99da71f6478459fa419db6e371b1",
+      "reason": "Release/source/CLI contracts use temporary files and recorded adapters; checkpoint values are explicit fixture inputs."
+    },
+    {
+      "path": "tests/test_standard_event_loop.py",
+      "sha256": "1a006b645aca350dc3cba36868ac0dd1e0127f3921e602e8f2775d714b5c1e1b",
+      "reason": "Loop-policy entrypoints use injected/observed startup adapters, not native checkpoint execution."
+    },
+    {
+      "path": "tests/test_terminal_backend.py",
+      "sha256": "8394fd0d18235502ea79f86987cc0a3d9a261185c5e7623c7ced094462e496b5",
+      "reason": "Real POSIX PTYs, WebSocket routes and isolated Session lifecycle records without checkpoint threads; changing checkpoint mode does not alter these cases."
+    },
+    {
+      "path": "tests/test_terminal_protocol.py",
+      "sha256": "34539db5f10fabe7346e298169014a0e61d9582003808a64532bfabf4e799620",
+      "reason": "Pure terminal output framing and replay windows; no Session checkpoint dependency."
+    },
+    {
+      "path": "tests/test_terminal_tools.py",
+      "sha256": "aa663a24dfa1a8b96e146ce9ba13c421859385d97726fbb2633a21ba5f07346e",
+      "reason": "Real POSIX terminals, isolated approval and session fixtures, and model tool binding without native checkpoint execution."
+    },
+    {
+      "path": "tests/test_test_suite_cache.py",
+      "sha256": "b2627bc44a28abbc67bbb43769314c27394bfb694a4657df336a2e138b9b2fc5",
+      "reason": "Phase receipt identities/evidence validation use temporary files, no native storage."
+    },
+    {
+      "path": "tests/test_tool_error_details.py",
+      "sha256": "071fa527628caa13ca1abca2f27d24b482f7c7da3bdc80aef371812660b6cb88",
+      "reason": "Direct tool input/error projection, no Session/native saver."
+    },
+    {
+      "path": "tests/test_tool_provider_schema.py",
+      "sha256": "2f24983595027701c83cc410216d1129da90eddfab6e34d46c7fb9e3cb9f8d42",
+      "reason": "Tool JSON-schema normalization with fake Binder, no Session/native saver."
+    },
+    {
+      "path": "tests/test_ui_settings_config.py",
+      "sha256": "0a7bab622385561cbd75b235a818bf221298ae868a95ca60f799cd7c8e1caa6a",
+      "reason": "Explicit child configuration and settings routes, no Session invocation."
+    },
+    {
+      "path": "tests/test_usage_http_attempts.py",
+      "sha256": "e15d4fe110f6723ba56773951ca274d91f2eb3315b4b9bd1b6a10b8f0be05e50",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_usage_stream_coalesce.py",
+      "sha256": "74ddd9d44c8cc5cb5a6747ddf88ce606490877f93030140baa769c9adb456332",
+      "reason": "Direct provider/wrapper/graph-node, policy or compression fixtures use scripted/loopback models, not native Session execution."
+    },
+    {
+      "path": "tests/test_workflow_execution_identity_memo.py",
+      "sha256": "d8ca27760ec17e56aa160897a0b200d72b83899f4e6370bbd8a55c18543c4bab",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_executor_observability.py",
+      "sha256": "02e7f2d5992c45581ff558960aaeddea3b8101a6d43e03e42db12a358a168048",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_file_literal_boundaries.py",
+      "sha256": "4378b442dacae3ee5ef948d6c290fbd44bd3c56ef99815699154b71aa76534a7",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_http_policy.py",
+      "sha256": "db15dba15f39cc1482ad368c740ed74b6d61fbb9d17c8014981a340aac1e66fa",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_manual_tail.py",
+      "sha256": "9950f8549bcdb346484327750745daf217edb31b4ab481ceeec1580dd48e7514",
+      "reason": "native_saver(backend) plus install_saver inject an enabled saver; internal SQLite and explicit off/error cases still execute in the first all pass."
+    },
+    {
+      "path": "tests/test_workflow_recovery_timeout.py",
+      "sha256": "c730afeca729070feb569a8c3a580d83bd838963e6189582e57318c067cb8387",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_stop_owner_startup.py",
+      "sha256": "dbadc501f1ec64a9dd7ebc26a07b38b6da73818d173feae3120718ca76886a26",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_subprocess_recovery.py",
+      "sha256": "1ca601afa25b39c05ffa4f11638b3fb7ec904cbfbf0259c04ecf05f66c36d6ab",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_tool_policy.py",
+      "sha256": "9bd2a9b835f814bdd1fae563e17f53acef36b42c2ec13e480fc1f28733a4b532",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workflow_variable_resolution.py",
+      "sha256": "96cc5a4f2ba569eea48238f0295615c781ee918799caeb9378ee8e390249cbe3",
+      "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
+    },
+    {
+      "path": "tests/test_workspace_attachments.py",
+      "sha256": "567b217182e096ed7a879c0e1d948af467307e9a724701f1f2d13ba2df355cef",
+      "reason": "Workspace authorizer/cache/file/image/tool fixtures use explicit metadata and fake adapters without a running Session graph."
+    }
+  ],
+  "matrix": [
+    {
+      "path": "tests/test_agent_definition_refresh.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_agent_output_recovery.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_agent_session_compression.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_agent_wait_tools.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_chat_session_guardrails.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_chat_stream_connection.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_chat_stream_events.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_chat_stream_retry.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_chat_stream_tools.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_checkpoint_resume_finalization.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_checkpoint_suite_mode_counterparts.py",
+      "reason": "Native counterparts of legacy off-mode scenarios remain a dedicated conservative outer-mode contract pool."
+    },
+    {
+      "path": "tests/test_extension_sessions.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_invocation_outcomes.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_memory_workflow_meter_context.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_owned_process_cleanup.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_process_detach_boundaries.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_session_residency.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_tool_input_recovery.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_tool_node_guard_errors.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_tool_resume_recovery.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_usage_session_attempts.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_user_message_injection.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_web_server_lifespan.py",
+      "reason": "Real process/lifespan or Executor helper paths may inherit suite configuration; preserve outer-mode integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_active_task_index.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_agent_node_timeout.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_agent_output_cleanup.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_agent_terminal_errors.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_execution_control.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_executor_pool_load.py",
+      "reason": "Load and SIGKILL recovery start real Executors whose Web lifespan starts the checkpoint store when the outer configuration enables it."
+    },
+    {
+      "path": "tests/test_workflow_executor_pool_scenarios.py",
+      "reason": "Real process/lifespan or Executor helper paths may inherit suite configuration; preserve outer-mode integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_executor_protocol.py",
+      "reason": "Real process/lifespan or Executor helper paths may inherit suite configuration; preserve outer-mode integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_executor_readiness.py",
+      "reason": "Real process/lifespan or Executor helper paths may inherit suite configuration; preserve outer-mode integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_extension_readonly.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_loop_rejections.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_main_task_management.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_node_retry_engine.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_process_cleanup.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_recovery_regressions.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_request_fingerprint.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_runtime_guards.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_script_reject_process.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_script_reject_upstream.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_task_execution_budget.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_task_recovery.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    },
+    {
+      "path": "tests/test_workflow_token_usage.py",
+      "reason": "Real Session/Workflow lifecycle or helper may consume the outer checkpoint configuration; preserve off/SQLite integration coverage."
+    }
+  ]
+}

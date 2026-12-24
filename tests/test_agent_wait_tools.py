@@ -12,6 +12,7 @@ from src.agent.session import AgentSession
 from src.agent.session_manager import SessionManager
 from src.mcp.tool_adapter import create_session_tools
 from src.session.context import set_session_context
+from src.session import context as session_context
 from src.workflow.definition import WorkflowDef
 from src.workflow.main_result_tools import (
     create_get_node_messages_tool,
@@ -24,6 +25,36 @@ from src.workflow.tools import create_get_task_status_tool
 
 def _json_result(raw: str) -> dict:
     return json.loads(raw)
+
+
+@pytest.fixture(autouse=True)
+def isolated_session_context():
+    # Synchronous setup also writes this ContextVar. Clear incoming identities
+    # and restore the caller's context even when a wait/assertion is cancelled.
+    token = session_context._session_ctx.set({})
+    try:
+        yield
+    finally:
+        session_context._session_ctx.reset(token)
+
+
+def test_write_tools_without_calling_session_require_identity():
+    async def exercise():
+        manager = SessionManager()
+        existing = AgentSession(session_id="existing", session_type="main")
+        manager.register_main(existing)
+        tools = {tool.name: tool for tool in create_session_tools(manager)}
+
+        for name, arguments in (
+            ("create_sub_session", {"task_description": "delegate"}),
+            ("send_message", {"session_id": "existing", "content": "deliver"}),
+        ):
+            result = _json_result(await tools[name].ainvoke(arguments))
+            assert result["success"] is False and result["code"] == "session_required"
+        assert set(manager.sessions) == {"existing"}
+        assert existing.inbox.empty()
+
+    asyncio.run(exercise())
 
 
 async def _cancel(task: asyncio.Task) -> None:

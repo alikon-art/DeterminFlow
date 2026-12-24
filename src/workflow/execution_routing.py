@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from src.core.process_groups import finish_cleanup
+
 from .active_task_index import ACTIVE_TASK_STATUSES, RECOVERY_TASK_STATUSES
 from .executor_client import ExecutorUnavailable
 
@@ -204,6 +206,8 @@ class WorkflowExecutionRoutingMixin:
         runners = [task for task in self._running_tasks.values() if not task.done()]
         for runner in runners:
             runner.cancel()
-        if runners:
-            await asyncio.gather(*runners, return_exceptions=True)
-        self._running_tasks.clear()
+        try:
+            if runners:
+                await finish_cleanup(asyncio.gather(*runners, return_exceptions=True))
+        finally:
+            self._running_tasks.clear()

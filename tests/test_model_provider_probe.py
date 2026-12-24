@@ -67,17 +67,13 @@ def test_probe_runs_one_minimal_inference_without_retries(monkeypatch) -> None:
     result = asyncio.run(model_probe.probe_configured_model("provider-a:model-a"))
 
     assert llm.prompts == [model_probe.PROBE_PROMPT]
-    assert captured == {
-        "model_override": "provider-a:model-a",
-        "streaming": False,
-        "model_params": {
-            "thinking_enabled": False,
-            "reasoning_effort": "low",
-        },
-        "provider_retries_enabled": False,
-        "max_tokens": model_probe.PROBE_MAX_OUTPUT_TOKENS,
-        "timeout": model_probe.PROBE_TIMEOUT_SECONDS,
-    }
+    assert captured["model_override"] == "provider-a:model-a"
+    assert captured["streaming"] is False
+    assert captured["provider_retries_enabled"] is False
+    assert captured["max_tokens"] == model_probe.PROBE_MAX_OUTPUT_TOKENS
+    assert captured["timeout"] == model_probe.PROBE_TIMEOUT_SECONDS
+    assert captured["model_params"]["thinking_enabled"] is False
+    assert captured["model_params"]["reasoning_effort"] == "low"
     assert result["ok"] is True
     assert result["model"] == "provider-a:model-a"
     assert result["content"] == "OK"
@@ -144,19 +140,21 @@ def test_probe_timeout_is_single_attempt_and_sanitized(monkeypatch) -> None:
 
         async def ainvoke(self, _prompt: str):
             self.calls += 1
-            await asyncio.sleep(1)
+            await asyncio.Event().wait()
 
     llm = SlowLlm()
     monkeypatch.setattr(model_probe, "get_model_manager", _ProbeModelManager)
     monkeypatch.setattr(model_probe, "create_llm", lambda **_kwargs: llm)
 
-    with pytest.raises(ModelProbeError) as exc_info:
-        asyncio.run(
-            model_probe.probe_configured_model(
+    async def scenario():
+        async with asyncio.timeout(1):
+            await model_probe.probe_configured_model(
                 "provider-a:model-a",
                 timeout_seconds=0.001,
             )
-        )
+
+    with pytest.raises(ModelProbeError) as exc_info:
+        asyncio.run(scenario())
 
     assert llm.calls == 1
     assert exc_info.value.code == "provider_timeout"
@@ -206,7 +204,7 @@ def test_probe_requires_canonical_model_reference(model: str) -> None:
 
 
 def test_probe_api_preserves_stable_error_shape(monkeypatch) -> None:
-    async def fail_probe(_model: str):
+    async def fail_probe(_model: str, **_kwargs):
         raise ModelProbeError("provider_timeout", "供应商推理请求超时", 504)
 
     monkeypatch.setattr(model_probe, "probe_configured_model", fail_probe)
@@ -281,7 +279,11 @@ def test_create_llm_disables_sdk_and_core_retries(
         "src.core.model_manager.get_model_manager",
         lambda: manager,
     )
-    monkeypatch.setattr(llm_client_module, "ChatOpenAI", FakeChatOpenAI)
+    monkeypatch.setattr(
+        llm_client_module,
+        "UsageSafeChatOpenAI",
+        FakeChatOpenAI,
+    )
     monkeypatch.setattr(
         llm_client_module,
         "_wrap_llm_with_retry",

@@ -10,6 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .task_files import is_task_sidecar_name
+else:
+    # Production packages this CLI and its standard-library helper together.
+    from task_files import is_task_sidecar_name
+
 SCHEMA_VERSION = 1
 NORMAL_MODE = "normal"
 DRAINING_MODE = "draining"
@@ -127,18 +133,21 @@ class ExecutionControl:
         )
         temporary = Path(temporary_name)
         try:
-            os.fchmod(descriptor, 0o600)
+            if os.name != "nt":
+                os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump(document, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
-            directory_fd = os.open(parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            # Windows cannot open a directory for fsync.
+            if os.name != "nt":
+                directory_fd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         finally:
             temporary.unlink(missing_ok=True)
         return self.read()
@@ -147,12 +156,16 @@ class ExecutionControl:
         counts = {status: 0 for status in sorted(ACTIVE_TASK_STATUSES)}
         unreadable_task_files = 0
         scanned_task_files = 0
+        skipped_task_sidecars = 0
         if self.workflows_dir.exists():
             for task_path in self.workflows_dir.glob("*/tasks/*.json"):
                 scanned_task_files += 1
                 try:
                     if task_path.is_symlink() or not task_path.is_file():
                         raise ValueError("task path must be a regular file")
+                    if is_task_sidecar_name(task_path.name):
+                        skipped_task_sidecars += 1
+                        continue
                     task = json.loads(task_path.read_text(encoding="utf-8"))
                     if not isinstance(task, dict) or not isinstance(
                         task.get("status"), str
@@ -175,6 +188,7 @@ class ExecutionControl:
             "active_task_count": active_task_count,
             "active_status_counts": counts,
             "scanned_task_files": scanned_task_files,
+            "skipped_task_sidecars": skipped_task_sidecars,
             "unreadable_task_files": unreadable_task_files,
             "quiescent": active_task_count == 0 and unreadable_task_files == 0,
         }

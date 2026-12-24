@@ -8,17 +8,20 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from desktop.scripts.official_plugin_lock import (
+    fetch_from_local_repository,
     load_official_plugin_lock,
     pin_official_sources,
     validate_locked_catalog,
 )
 from src.extension_host.plugin_preflight import validate_plugin_checkout
 from src.extension_host.source_config import (
+    PluginSourceConfig,
     fetch_plugin_catalog,
     load_plugin_sources,
 )
@@ -26,8 +29,16 @@ from src.plugin_system.release import prepare_release_snapshot
 from src.plugin_system.store import PluginStore
 
 
-def stage_official_plugins(repo_root: Path, output_dir: Path) -> dict[str, object]:
-    """Resolve the current official catalog and stage exact immutable revisions."""
+def stage_official_plugins(
+    repo_root: Path,
+    output_dir: Path,
+    *,
+    repository: Path | None = None,
+) -> dict[str, object]:
+    """Resolve the locked official catalog and stage exact immutable revisions.
+
+    ``repository`` names a local Git repository to read the locked commit from.
+    """
     source_file = (
         repo_root / "desktop" / "generated" / "default-config" / "plugin-sources.json"
     )
@@ -38,6 +49,15 @@ def stage_official_plugins(repo_root: Path, output_dir: Path) -> dict[str, objec
     )
     lock = load_official_plugin_lock(repo_root)
     sources = pin_official_sources(configured_sources, lock)
+    with fetch_from_local_repository(lock["source"]["url"], repository):
+        return _stage_locked_plugins(sources, lock, output_dir)
+
+
+def _stage_locked_plugins(
+    sources: tuple[PluginSourceConfig, ...],
+    lock: dict[str, Any],
+    output_dir: Path,
+) -> dict[str, object]:
     catalog = fetch_plugin_catalog(sources)
     entries = validate_locked_catalog(catalog, lock)
 
@@ -101,10 +121,15 @@ def main() -> int:
         default=Path(__file__).resolve().parents[2],
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--plugin-repository",
+        type=Path,
+        help="Read the locked commit from this local Git repository instead of the official one.",
+    )
     options = parser.parse_args()
     repo_root = options.repo_root.resolve()
     output = options.output or repo_root / "desktop" / "generated" / "bundled-plugins"
-    stage_official_plugins(repo_root, output.resolve())
+    stage_official_plugins(repo_root, output.resolve(), repository=options.plugin_repository)
     return 0
 
 

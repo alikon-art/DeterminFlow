@@ -3,12 +3,9 @@ name: script-library-guide
 description: >-
   创建、更新、删除、引用或排查 DeterminFlow Script Library 脚本时必须加载此技能；也适用于 Workflow Script 节点、inline 与 library 选择、SCRIPT.md、script_argv、共享 workspace、WF_VAR/script_out 输出协议、Plugin 脚本 owner 冲突与 Task 身份冻结。
 metadata:
-  display_name: script-library-guide
-  version: 1.0.0
-  author: system
-  category: workflow
-  priority: 50
-  workflow_only: false
+  version: 1.0.1
+  author: DeterminFlow
+  language: zh-CN
 ---
 
 # Script Library 指南
@@ -39,6 +36,18 @@ Task 创建时会冻结 library 脚本的 owner、revision 与文件摘要。执
 Plugin revision 漂移时拒绝执行。因此更新脚本后要创建新 Task，不能期待旧 Task 自动采用
 新内容。
 
+## 独立运行边界
+
+- Plugin Script Library 必须在没有 Core 源码和 Plugin Backend Python package 的环境中运行。
+- 业务 helper 必须放在当前 `{group}/{script}` 目录内并随脚本交付；不得依赖组级 helper、
+  兄弟脚本目录，也不得通过 `PYTHONPATH`、
+  `sys.path` 或 checkout 相对路径寻找 Plugin Backend。
+- Python 标准库可直接使用；第三方依赖必须由 Plugin `[installation].requirements` 声明。
+- Plugin 预检会静态拒绝 `src`、Manifest backend package、组级 helper、兄弟脚本和 Plugin 根目录
+  其他 Python package 的直接或字面量动态 import，但不会执行脚本。Plugin 开发测试还必须逐脚本
+  目录复制到隔离位置，
+  清除源码 `PYTHONPATH`，并实际启动每个入口以覆盖动态路径和工作目录假设。
+
 ## Script 节点配置
 
 新节点使用数组形式 `script_argv`：
@@ -67,6 +76,11 @@ Plugin revision 漂移时拒绝执行。因此更新脚本后要创建新 Task�
 引擎直接以 argv 启动，不经过 Shell。执行工作目录是 Workflow 共享 workspace。环境变量
 包括 `WORKFLOW_ID`、`TASK_ID`、`SCRIPT_DIR`、`WORKSPACE_DIR`；Plugin owner 还可提供其
 声明的运行环境。
+
+不要在脚本里自己创建后台守护进程；如果需要，自己负责停止。Task.stop 只保证清理仍
+继承本次调用进程组的后代；主动 setpgid 换组或 setsid 换会话后不在这项保证内。
+process 模式的 Executor 退出时会补充清理仍属旧 SID 的后代，但无法覆盖主动 setsid；
+inline 模式没有这层独立 Executor 清理。不要依赖 Executor 退出管理后台服务。
 
 ## 输出协议
 

@@ -155,6 +155,9 @@ endpoint = "{endpoint}"
         parse_extension_manifest(manifest)
 
 
+# Scalar and empty commands, unknown and malformed placeholders, traversal
+# with each path separator, absolute workdirs, boolean timeout, unsupported
+# keys and an empty hook cover distinct manifest rules.
 @pytest.mark.parametrize(
     ("lifecycle", "message"),
     [

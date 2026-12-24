@@ -9,11 +9,29 @@ ToolAssembler — 统一工具组装管理器
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import StructuredTool
 
+from src import config
+from src.agent.definition import ALL_AGENT_DISALLOWED_TOOLS
+from src.agent.session_scope import is_interactive_delegated_sub, is_interactive_main
+from src.terminal import manager as terminal_service
+from src.terminal.session import TerminalError
+from src.tools.terminal_tools import TERMINAL_TOOL_NAMES, is_terminal_tool, terminal_caller_eligible
+
+INTERACTIVE_MAIN_ONLY_TOOLS: frozenset[str] = frozenset({
+    "update_plan",
+    "wrap_up",
+    "dismiss_proposal",
+})
+
+SUB_SESSION_DISALLOWED_TOOLS: frozenset[str] = frozenset(
+    ALL_AGENT_DISALLOWED_TOOLS | {"check_main_progress"} | INTERACTIVE_MAIN_ONLY_TOOLS
+)
+
 if TYPE_CHECKING:
+    from src.agent.session import AgentSession
     from src.agent.session_manager import SessionManager
     from src.tools.registry import ToolRegistry
 
@@ -50,31 +68,99 @@ class ToolAssembler:
             return agent_def.prompt_template
         return "subagent"
 
-    def build(self, agent_type: str, **kwargs) -> list[StructuredTool]:
-        """组装指定 agent_type 的完整工具列表。通过 AgentDefinition.prompt_template 路由。
+    def build(
+        self,
+        agent_type: str,
+        *,
+        session_type: Literal["main", "sub"] = "main",
+        interactive_sub: bool = False,
+        **kwargs,
+    ) -> list[StructuredTool]:
+        """组装指定 agent_type 的完整工具列表。通过 AgentDefinition.prompt_template 路由，
+        并按显式 session_type 施加能力门禁。
 
         Args:
-            agent_type: Agent 类型（如 "main", "coder", "researcher" 等）
+            agent_type: Agent 类型（如 "main", "subagent" 等）
+            session_type: 会话类型（"main" 或 "sub"）；"sub" 一律剔除所有编排工具
+            interactive_sub: 是否为交互里派出的子代理；为真时剔除 ask_user
             **kwargs:
                 is_workflow_node: bool    # subagent — 是否注入 complete_node_task
                 agent_definition: AgentDefinition  # subagent — agent 配置
                 llm_client: LLM           # 可覆盖默认 LLM 客户端
                 workspace_path: str       # 是否生成 coding tools（subagent 用）
                 is_workflow: bool         # main — 是否注入 workflow 工具
+                session: AgentSession    # 终端工具资格，使用实际会话属性
 
         Returns:
             LangChain StructuredTool 列表
         """
+        if session_type not in ("main", "sub"):
+            raise ValueError(f"不支持的会话类型: {session_type!r}")
         prompt_template = self._resolve_prompt_template(agent_type)
 
         if prompt_template == "main":
-            return self._build_main(**kwargs)
+            tools = self._build_main(**kwargs)
         elif prompt_template == "compressor":
-            return []
+            tools = []
         else:
             # 未知模板（例如 Extension 提供的自定义 Agent 类型）
             # 统一按 subagent 路由工具，prompt sections 由 prompts_config 单独加载
-            return self._build_subagent(**kwargs)
+            tools = self._build_subagent(**kwargs)
+
+        if session_type == "sub":
+            tools = [tool for tool in tools if tool.name not in SUB_SESSION_DISALLOWED_TOOLS]
+        session = kwargs.get("session")
+        is_workflow = bool(kwargs.get("is_workflow", False)) or (
+            session is not None and getattr(session, "runtime_scope", None) == "workflow"
+        )
+        if session_type == "main" and (
+            is_workflow or (session is not None and not is_interactive_main(session))
+        ):
+            tools = [tool for tool in tools if tool.name not in INTERACTIVE_MAIN_ONLY_TOOLS]
+        if interactive_sub or (session is not None and is_interactive_delegated_sub(session)):
+            tools = [tool for tool in tools if tool.name != "ask_user"]
+        return tools
+
+    def filter_terminal_tools(
+        self, tools: list[StructuredTool], *, session: AgentSession | None,
+        agent_definition=None, is_workflow: bool = False,
+        is_workflow_node: bool = False, startup_recovery: bool = False,
+    ) -> list[StructuredTool]:
+        """Apply terminal visibility to a final tool list, including startup recovery."""
+        if not any(is_terminal_tool(tool) for tool in tools):
+            return tools
+        without_terminals = [tool for tool in tools if not is_terminal_tool(tool)]
+        if (
+            not config.terminal_enabled() or is_workflow or is_workflow_node
+            or not terminal_caller_eligible(session)
+        ):
+            return without_terminals
+        if agent_definition is None:
+            from src.agent.definition import get_agent_definition
+
+            agent_definition = get_agent_definition(session.agent_type)
+        template = getattr(agent_definition, "prompt_template", "subagent")
+        if template == "compressor":
+            return without_terminals
+        if template != "main":
+            command_tools = [tool for tool in tools if tool.name == "execute_command"]
+            if startup_recovery:
+                # Recovery's legacy list contains every factory. Evaluate the
+                # effective command permission without altering that list.
+                from src.agent.definition import resolve_agent_tools
+
+                command_tools = (
+                    resolve_agent_tools(agent_definition, command_tools, []) if agent_definition else []
+                )
+            if not command_tools:
+                return without_terminals
+        if session.parent_id:
+            try:
+                terminal_service.terminal_manager.resolve_root(self._session_mgr, session.parent_id)
+            except TerminalError:
+                return without_terminals
+        disallowed = set(getattr(agent_definition, "disallowed_tools", None) or ()) & TERMINAL_TOOL_NAMES
+        return [tool for tool in tools if not is_terminal_tool(tool) or tool.name not in disallowed]
 
     def _build_main(self, **kwargs) -> list[StructuredTool]:
         """组装 main agent 工具：registry 中的全部功能工具。
@@ -94,7 +180,11 @@ class ToolAssembler:
             workflow_manager=getattr(self._session_mgr, "_workflow_manager", None),
         )
 
-        all_tools = self._registry.instantiate_all(**deps)
+        all_tools = self.filter_terminal_tools(
+            self._registry.instantiate_all(**deps), session=kwargs.get("session"),
+            agent_definition=kwargs.get("agent_definition"), is_workflow=kwargs.get("is_workflow", False),
+            is_workflow_node=kwargs.get("is_workflow_node", False),
+        )
 
         logger.info(f"Main agent 工具组装完成: {len(all_tools)} 个")
         return all_tools
@@ -132,14 +222,20 @@ class ToolAssembler:
             }
             available = [t for t in available if t.name not in coding_names]
 
+        candidate_terminals = [tool for tool in available if is_terminal_tool(tool)]
         sub_tools = create_sub_agent_tools(
             self._session_mgr,
-            available_mcp_tools=available,
+            available_mcp_tools=[tool for tool in available if not is_terminal_tool(tool)],
             agent_definition=agent_definition,
             is_workflow_node=is_workflow_node,
             enable_complete_node_task=enable_complete_node_task,
             enable_reject_upstream=enable_reject_upstream,
         )
 
+        sub_tools = self.filter_terminal_tools(
+            [*sub_tools, *candidate_terminals], session=kwargs.get("session"),
+            agent_definition=agent_definition, is_workflow=kwargs.get("is_workflow", False),
+            is_workflow_node=is_workflow_node,
+        )
         logger.info(f"Sub agent 工具组装完成: {len(sub_tools)} 个 (workflow={is_workflow_node})")
         return sub_tools

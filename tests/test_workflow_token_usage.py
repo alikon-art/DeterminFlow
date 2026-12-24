@@ -355,6 +355,9 @@ def test_tencent_peak_rule_is_isolated_from_deepseek_direct_provider():
     assert result["calls"][1]["pricing_snapshot"]["time_band"]["id"] == "peak"
 
 
+# NaN, infinity, invalid timezone or window, malformed rate map or key,
+# malformed band list or time, invalid multiplier and invalid token unit must
+# each suppress pricing.
 @pytest.mark.parametrize(
     "case",
     [
@@ -865,7 +868,6 @@ def test_from_node_retry_resets_state_but_preserves_usage_ledger():
         },
         completed_at="2026-07-18T10:01:00+08:00",
         current_node_id="writer",
-        run_id="run-old",
         control_flow_state={
             "conditions": {"choice": {"selected_target": "old-branch"}},
             "loops": {"loop": {"status": "completed"}},
@@ -929,7 +931,6 @@ def test_from_node_retry_resets_state_but_preserves_usage_ledger():
     ]
     assert task.completed_at is None
     assert task.current_node_id is None
-    assert task.run_id is None
 
 
 def test_workflow_token_usage_endpoint_returns_calls_cost_and_snapshot(tmp_path, monkeypatch):

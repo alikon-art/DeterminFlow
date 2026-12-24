@@ -15,7 +15,6 @@ from src.workflow.definition import (
     WorkflowEdge,
     WorkflowGateway,
     WorkflowNode,
-    WorkflowRunRecord,
     WorkflowTask,
 )
 from src.workflow.engine import WorkflowEngine
@@ -127,7 +126,6 @@ def _run_sequence(
         parent_id="main",
         on_node_started=lambda _state: None,
         needs_approval=False,
-        run_record=WorkflowRunRecord(workflow_id=definition.workflow_id),
     ))
 
 
@@ -383,7 +381,6 @@ def test_parallel_resume_does_not_rerun_completed_branch(monkeypatch):
         return await engine._execute_parallel_branches(
             definition, task, branches, {}, set(), None, "main",
             lambda _state: None, False,
-            WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     assert asyncio.run(_run()) == "retry_waiting"
@@ -412,7 +409,6 @@ def test_parallel_retry_waiting_takes_priority_over_terminal_failure(monkeypatch
         return await engine._execute_parallel_branches(
             definition, task, branches, {}, set(), None, "main",
             lambda _state: None, False,
-            WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     assert asyncio.run(_run()) == "retry_waiting"
@@ -459,7 +455,6 @@ def test_condition_choice_is_frozen_and_complete_branch_resumes(monkeypatch):
         return await engine._evaluate_condition_gateway(
             definition, task, step, set(), None, "main",
             lambda _state: None, False,
-            WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     assert asyncio.run(_run()) == "retry_waiting"
@@ -513,7 +508,6 @@ def test_plan_segment_runs_default_condition_branch_then_common_tail(monkeypatch
             parent_id="main",
             on_node_started=lambda _state: None,
             needs_approval=False,
-            run_record=WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     assert asyncio.run(_run()) == "completed"
@@ -602,7 +596,6 @@ def test_condition_branch_preserves_nested_parallel_gateway(monkeypatch):
             parent_id="main",
             on_node_started=lambda _state: None,
             needs_approval=False,
-            run_record=WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     assert asyncio.run(_run()) == "completed"
@@ -686,7 +679,6 @@ def test_condition_nested_parallel_resume_keeps_choice_and_completed_writers(
             parent_id="main",
             on_node_started=lambda _state: None,
             needs_approval=False,
-            run_record=WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     assert asyncio.run(_run()) == "retry_waiting"
@@ -767,7 +759,6 @@ def test_loop_resume_continues_current_iteration_without_rerunning_prefix(monkey
         return await engine._execute_loop_gateway(
             definition, task, step, set(), None, "main",
             lambda _state: None, False,
-            WorkflowRunRecord(workflow_id=definition.workflow_id),
         )
 
     first_outcome = asyncio.run(_run())

@@ -70,6 +70,7 @@ def _save_task(
     task_status: str = "failed",
     node_status: str = "failed",
     node: WorkflowNode | None = None,
+    storage_revision: int | None = None,
 ) -> WorkflowTask:
     definition = WorkflowDef(
         workflow_id=workflow_id,
@@ -99,6 +100,10 @@ def _save_task(
         snapshot_definition=definition.to_dict(),
         parameter_values={"topic": "原始主题"},
         node_states={"writer": state},
+        # Revision 0 is legal only when this helper creates the task file.
+        # A caller that replaces an existing workflow/task id must pass the
+        # revision already committed for that snapshot.
+        storage_revision=0 if storage_revision is None else storage_revision,
     )
     manager._save_task(task)
     return task

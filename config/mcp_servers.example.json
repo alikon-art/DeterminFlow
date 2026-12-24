@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "work-review": {
+      "command": "/absolute/path/to/work-review-mcp-server",
+      "args": [],
+      "env": {
+        "WORK_REVIEW_DB_PATH": "/absolute/path/to/work_review.db",
+        "WORK_REVIEW_CONFIG_PATH": "/absolute/path/to/config.json"
+      }
+    }
+  }
+}

@@ -9,22 +9,23 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-import json
 import logging
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
+from src.core.process_groups import finish_cleanup
+
 from .definition import (
-    WorkflowDef, WorkflowNode, WorkflowState, WorkflowTask,
-    NodeExecutionState, WorkflowRunRecord,
-    _now_iso, _generate_id,
+    WorkflowDef, WorkflowNode, WorkflowTask,
+    NodeExecutionState,
+    _now_iso,
 )
 from .nodes import registry, NodeContext, NodeResult
 from .execution_flow import WorkflowFlowMixin
-from .execution_loop import MAX_LOOP_ITERATIONS, WorkflowLoopMixin
+from .execution_loop import WorkflowLoopMixin
 from .failure_policy import (
     begin_node_attempt,
+    clear_completed_recovery,
     normalize_node_status,
     record_attempt,
 )
@@ -86,88 +87,40 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
     # 核心执行方法
     # ============================================================
 
-    async def execute(self, definition: WorkflowDef, state: WorkflowState,
-                      from_node_id: str | None = None,
-                      pre_created_session_id: str | None = None) -> WorkflowState:
-        run_id = _generate_id("run")
-        state.status = "running"
-        state.current_run_id = run_id
-        state.started_at = state.started_at or _now_iso()
-        state.current_node_id = None
-
-        execution_order = state.get_execution_order(definition)
-        if not execution_order:
-            state.status = "completed"; state.completed_at = _now_iso()
-            return state
-
-        if from_node_id:
-            try:
-                idx = execution_order.index(from_node_id)
-                execution_order = execution_order[idx:]
-            except ValueError:
-                pass
-
-        run_record = WorkflowRunRecord(run_id=run_id, workflow_id=definition.workflow_id)
-
-        # 使用预创建的 session 或新建
-        if pre_created_session_id and pre_created_session_id in self._session_manager.sessions:
-            wf_main_id = pre_created_session_id
-        else:
-            from src.core.llm_client import create_llm
-            wf_main = await self._session_manager.init_workflow_main(
-                llm_client=create_llm(streaming=True),
-                workflow_id=definition.workflow_id,
-                task_description=f"Workflow: {definition.workflow_id}",
-            )
-            register = getattr(self._session_manager, "register_runtime_session", None)
-            if callable(register):
-                register(wf_main)
-            else:
-                self._session_manager.sessions[wf_main.session_id] = wf_main
-            wf_main_id = wf_main.session_id
-
-        shared_ws = self._ws_manager.resolve_workflow_workspace(
-            definition.workflow_id,
-        )
-
-        try:
-            for node_id in execution_order:
-                node_def = definition.get_node(node_id)
-                if node_def is None: continue
-                state.current_node_id = node_id
-                node_state = state.node_states.get(node_id, NodeExecutionState(node_id=node_id))
-                node_state.status = "running"; node_state.started_at = _now_iso()
-                state.node_states[node_id] = node_state
-                exec_state = await self._execute_node(definition, node_def, node_state, shared_ws,
-                                                       parent_id=wf_main_id, node_states=state.node_states)
-                state.node_states[node_id] = exec_state
-                run_record.node_executions.append(exec_state)
-                if exec_state.status == "failed":
-                    state.status = "failed"; state.current_node_id = node_id
-                    run_record.status = "failed"; break
-            else:
-                state.status = "completed"; state.current_node_id = None
-                run_record.status = "completed"
-        except Exception as e:
-            state.status = "failed"; run_record.status = "failed"
-            logger.exception(f"工作流 {definition.workflow_id} 执行异常: {e}")
-
-        state.completed_at = _now_iso()
-        await self._finalize_run_artifacts(
-            definition.workflow_id,
-            wf_main_id,
-            run_record,
-        )
-        return state
-
     async def execute_task(self, definition: WorkflowDef, task: WorkflowTask,
                            from_node_id: str | None = None,
                            pre_created_session_id: str | None = None) -> WorkflowTask:
-        run_id = _generate_id("run")
-        task.status = "running"; task.run_id = run_id
+        task.status = "running"
         task.started_at = task.started_at or _now_iso()
         task.current_node_id = None
 
+        from .execution_budget import (
+            bind_task_execution_budget,
+            reset_task_execution_budget,
+        )
+
+        budget_token = bind_task_execution_budget(
+            task,
+            persist=lambda: self._save_task_state(definition.workflow_id, task),
+        )
+        try:
+            return await self._execute_task_with_budget(
+                definition,
+                task,
+                from_node_id=from_node_id,
+                pre_created_session_id=pre_created_session_id,
+            )
+        finally:
+            reset_task_execution_budget(budget_token)
+
+    async def _execute_task_with_budget(
+        self,
+        definition: WorkflowDef,
+        task: WorkflowTask,
+        *,
+        from_node_id: str | None = None,
+        pre_created_session_id: str | None = None,
+    ) -> WorkflowTask:
         # 使用预创建的 session 或新建
         if pre_created_session_id and pre_created_session_id in self._session_manager.sessions:
             wf_main_id = pre_created_session_id
@@ -188,7 +141,6 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
             wf_main_id = wf_main.session_id
             logger.info(f"Workflow main 已创建: {wf_main_id} (task={task.task_id})")
 
-        run_record = WorkflowRunRecord(run_id=run_id, workflow_id=definition.workflow_id)
         shared_ws = self._ws_manager.resolve_workflow_workspace(
             definition.workflow_id,
             override=getattr(task, "workspace_override", None),
@@ -233,63 +185,45 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
                 parent_id=node_parent_id,
                 on_node_started=_on_node_started,
                 needs_approval=needs_approval,
-                run_record=run_record,
                 start_index=plan_index,
             )
             if outcome in {"failed", "retry_waiting"}:
                 task.status = outcome
-                run_record.status = outcome
                 self._push_wf_task_update(definition.workflow_id, task)
             else:
                 task.status = "completed"; task.current_node_id = None
-                run_record.status = "completed"
         except Exception as e:
-            task.status = "failed"; run_record.status = "failed"
+            task.status = "failed"
             logger.exception(f"任务 {task.task_id} 执行异常: {e}")
             self._push_wf_task_update(definition.workflow_id, task)
 
         task.completed_at = None if task.status == "retry_waiting" else _now_iso()
-        await self._finalize_run_artifacts(
-            definition.workflow_id,
-            wf_main_id,
-            run_record,
-        )
+        await self._finalize_workflow_main(definition.workflow_id, wf_main_id)
         return task
 
-    async def _finalize_run_artifacts(
+    async def _finalize_workflow_main(
         self,
         workflow_id: str,
         workflow_main_id: str,
-        run_record: WorkflowRunRecord,
     ) -> None:
-        """Best-effort persistence for artifacts outside the execution result.
+        """Best-effort persistence of the Workflow Main Session after execution.
 
-        Node/task status is the business execution result. A session or run-record
-        write failure must remain an infrastructure error instead of rewriting an
+        Node/task status is the business execution result. A session write
+        failure must remain an infrastructure error instead of rewriting an
         already successful execution to ``failed``.
         """
         workflow_main = self._session_manager.sessions.get(workflow_main_id)
-        if workflow_main is not None:
-            workflow_main.status = "completed"
-            try:
-                await workflow_main.async_save()
-            except Exception:
-                logger.exception(
-                    "Workflow Main Session 收尾持久化失败，保留实际执行终态: "
-                    "workflow=%s session=%s",
-                    workflow_id,
-                    workflow_main_id,
-                )
-
+        if workflow_main is None:
+            return
+        workflow_main.status = "completed"
         try:
-            self._save_run_record(workflow_id, run_record)
+            await workflow_main.async_save()
         except Exception:
             logger.exception(
-                "Workflow Run 记录持久化失败，保留实际执行终态: "
-                "workflow=%s run=%s status=%s",
+                "Workflow Main Session 收尾持久化失败，保留实际执行终态: "
+                "workflow=%s session=%s",
                 workflow_id,
-                run_record.run_id,
-                run_record.status,
+                workflow_main_id,
             )
 
     def _do_save_task_state(
@@ -330,15 +264,18 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
                 task_data,
             )
             try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError:
-                # shield 会让外层立刻收到取消；仍需持锁等原子替换完成。
-                await asyncio.shield(future)
-                raise
+                # A cancelled runner still owns this write and its revision.
+                await finish_cleanup(future)
+            finally:
+                # The writer updates this token only after a visible rename;
+                # preserve it even if durability or the caller's wait failed.
+                task.storage_revision = task_data["storage_revision"]
+            from src.agent.checkpoint_turns import acknowledge_workflow_results
+            await acknowledge_workflow_results(self._session_manager, task_data)
 
     def _push_wf_task_update(self, workflow_id: str, task: WorkflowTask):
         """推送任务状态更新到 events 通道（非阻塞队列投递）。
-
+        
         注意：EventBus 已重构为纯队列投递（put_nowait），下方 emit_event
         内部无任何 await。create_task 仅用于将调用置于事件循环中运行，
         这是引擎中唯一保留的 create_task 调用（远不如 token 流路径频繁）。
@@ -418,6 +355,8 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
         needs_approval: bool = False,
         on_reject_upstream: Callable | None = None,
         on_node_checkpoint: Callable | None = None,
+        output_repair_feedback: str | None = None,
+        execution_target: str = "local",
     ) -> NodeExecutionState:
         """分发节点执行 — 根据 node_type 查找插件并调用 execute()。"""
         node_type = node_def.node_type or "agent"
@@ -425,6 +364,7 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
         if plugin_cls is None:
             node_state.status = "failed"
             node_state.error = f"未知节点类型: {node_type}"
+            node_state.error_info = {}
             node_state.completed_at = _now_iso()
             return node_state
 
@@ -435,7 +375,8 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
         # 首次 Attempt 冻结本节点实际收到的参数和上游摘要。后续自动/人工
         # 重试都复用该快照，避免循环变量、上游输出或系统时间漂移。
         if (
-            node_state.attempt_count > 0
+            output_repair_feedback is not None
+            or node_state.attempt_count > 0
             and node_state.next_attempt_trigger != "initial"
         ):
             enriched_pv = deepcopy(node_state.input_snapshot)
@@ -453,12 +394,19 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
                 shared_ws_path=session_ws_path,
             )
 
-        node_state = begin_node_attempt(
-            node_state,
-            started_at=_now_iso(),
-            input_snapshot=enriched_pv,
-            upstream_summary_snapshot=upstream_summary,
-        )
+        if output_repair_feedback is None:
+            node_state = begin_node_attempt(
+                node_state,
+                started_at=_now_iso(),
+                input_snapshot=enriched_pv,
+                upstream_summary_snapshot=upstream_summary,
+            )
+        else:
+            node_state.status = "running"
+            node_state.completed_at = None
+            node_state.error = ""
+            node_state.error_info = {}
+            node_state.outputs = {}
 
         async def _checkpoint() -> None:
             if on_node_checkpoint is not None:
@@ -484,6 +432,7 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
             checkpoint=_checkpoint,
             owner_environment=self._workflow_environment(workflow_id),
             workflow_environment=self._workflow_environment,
+            execution_target=execution_target,
         )
 
         plugin = plugin_cls()
@@ -498,22 +447,35 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
                 logger.debug("on_node_started 回调异常: node=%s", node_def.id, exc_info=True)
 
         try:
-            result = await plugin.execute(ctx)
+            result = (
+                await plugin.execute(ctx, repair_feedback=output_repair_feedback)
+                if output_repair_feedback is not None else await plugin.execute(ctx)
+            )
         except Exception as e:
             logger.exception(f"节点 {node_def.id} 执行异常: {e}")
-            result = NodeResult(status="failed", error=str(e))
+            from src.agent.session_errors import workflow_agent_failure_info
+            result = NodeResult(status="failed", error=str(e),
+                                error_info=workflow_agent_failure_info(exception=e))
 
         node_state.completed_at = _now_iso()
         node_state.summary = result.summary
         node_state.status = normalize_node_status(result.status)
+        node_state.checkpoint_turn_id = result.checkpoint_turn_id
         node_state.error = result.error
+        node_state.error_info = deepcopy(result.error_info)
         node_state.outputs = result.outputs or {}
+        node_state.output_retry_context = deepcopy(result.output_retry_context)
+        if result.moderation_recovery is not None:
+            node_state.moderation_recovery = deepcopy(result.moderation_recovery)
         node_state.stdout = result.stdout or ""
         node_state.stderr = result.stderr or ""
         result_token_usage = result.token_usage
         result_token_usage_calls = list(result.token_usage_calls)
         if result.session_id:
             session = getattr(self._session_manager, "sessions", {}).get(result.session_id)
+            if (result.checkpoint_turn_id and session is not None
+                    and (getattr(session, "session_checkpoint", None) or {}).get("turn_id") != result.checkpoint_turn_id):
+                session = None  # The Task receives the frozen native result, not a later turn's usage.
             if session and hasattr(session, "get_cumulative_token_usage"):
                 current = session.get_cumulative_token_usage()
                 if current:
@@ -543,6 +505,7 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
             status=node_state.status,
             completed_at=node_state.completed_at,
         )
+        node_state = clear_completed_recovery(node_state)
 
         # 将节点产出写入运行时变量池（供下游节点引用）
         if node_state.status == "completed" and result.outputs:
@@ -710,20 +673,3 @@ class WorkflowEngine(WorkflowFlowMixin, WorkflowLoopMixin):
         """推送节点状态事件 — 委托给 nodes/base.py 公共函数。"""
         from src.workflow.nodes.base import push_node_status
         push_node_status(workflow_id, node_id, session_id, summary, status, error)
-
-    def _save_run_record(self, workflow_id: str, record: WorkflowRunRecord):
-        from src.config import WORKFLOWS_DIR
-        runs_dir = WORKFLOWS_DIR / workflow_id / "runs"
-        runs_dir.mkdir(parents=True, exist_ok=True)
-        run_file = runs_dir / f"{record.run_id}.json"
-        tmp_file = run_file.with_suffix(".tmp")
-        try:
-            tmp_file.write_text(json.dumps(record.to_dict(), ensure_ascii=False, indent=2), encoding='utf-8')
-            os.replace(str(tmp_file), str(run_file))
-        except (IOError, OSError) as e:
-            logger.error(f"保存运行记录 {record.run_id} 失败: {e}")
-            try:
-                tmp_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise

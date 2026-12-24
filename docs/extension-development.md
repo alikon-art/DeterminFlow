@@ -1,5 +1,8 @@
 # Extension 开发指南
 
+工具的返回格式、报错规则与成败判定见 [工具结果契约](tool-results.md)。
+打包、安装和版本锁定见 [Plugin Package 规范](plugin-packages.md)。
+
 ## Manifest
 
 ```toml
@@ -9,7 +12,6 @@ name = "Example Tools"               # 展示名称
 version = "1.0.0"                    # 扩展版本
 api_version = "1"                    # Extension API 版本
 backend = "example.backend:create"   # 可选 Python entrypoint
-frontend = "example-tools"           # 可选前端模块 ID
 dependencies = []                     # 必需 Extension ID 完整列表
 capabilities = ["agent.tools"]       # 能力声明，仅用于审计
 
@@ -39,8 +41,6 @@ class ExampleExtension:
         registrar.add_router(router)
         registrar.add_tool_contributor(register_tools)
         registrar.add_health_check(check_dependency)
-        registrar.add_memory_provider(provider)
-        registrar.add_memory_scope_authorizer(authorizer)
 
     async def start(self, runtime):
         self.workflow = runtime.workflow_runtime
@@ -53,9 +53,62 @@ def create():
     return ExampleExtension()
 ```
 
+可用的注册方法：
+
+| 方法 | 用途 |
+|---|---|
+| `add_router` | 插件自己的 HTTP 路由 |
+| `add_tool_contributor` | Agent 工具 |
+| `add_prompt_context_provider` | 构建会话时加入的 Prompt 片段 |
+| `add_session_runtime` | 会话运行时 |
+| `add_session_hook` | 会话生命周期回调 |
+| `add_health_check` | 健康检查 |
+| `add_resource_path` | 资源路径 |
+
+### 社区版不提供的扩展面
+
+下面这些扩展面在 v1 里有，社区版从 v2.0.0 起不提供，使用时会被拒绝：
+
+| 扩展面 | 写法 | 拒绝时机 |
+|---|---|---|
+| 插件中间件 | `add_middleware` | 执行 `register()` 时 |
+| 插件后台进程 | Manifest 中的 `[[processes]]` | 安装预检和加载时 |
+| 记忆 | `capabilities` 中的 `memory` 或 `memory.*` | 安装预检和加载时 |
+| 记忆 | `add_memory_provider`、`add_memory_scope_authorizer` | 执行 `register()` 时 |
+| 持久工作区 | `capabilities` 中的 `workspace` 或 `workspace.*` | 安装预检和加载时 |
+| 持久工作区 | `add_workspace_provider`、`add_workspace_scope_authorizer` | 执行 `register()` 时 |
+| 任务级模型配置 | `create_task` 或创建任务的 HTTP 请求带 `node_model_overrides`、`node_model_params_overrides` | 创建任务时 |
+| 产品助手会话 | `runtime.session_runtime` | 读取该属性时 |
+
+报错格式为“社区版不提供这项扩展面：名称（写法）”，例如：
+
+```text
+社区版不提供这项扩展面：插件中间件（add_middleware）
+```
+
+安装预检时被拒绝的插件不会安装。已经在本机的插件在加载或执行 `register()` 时被拒绝，会进入 `degraded`。
+注册方法不存在时抛出的是 `AttributeError`，可以先用 `hasattr()` 判断。
+
+其他未列出的登记方法或建任务参数同样不可用，报错里会写明名称。
+
+旧数据里的产品助手会话不出现在会话列表中，访问时返回 403 并说明社区版不支持，原文件不改动。
+
+### 模型供应商
+
+插件可以提供模型供应商：在 `capabilities` 中声明 `model.providers`，并用 `add_router` 注册供应商的路由。
+没有单独的注册方法。
+
+### 注册与启动规则
+
 `register()` 只能声明贡献，不应连接数据库、启动任务或访问网络。I/O 初始化放在 `start()`，资源释放放在可重复调用的 `stop()`；即使启动只完成了一部分，Host 也可能调用 `stop()` 做回滚。
 
 Manifest 只接受 Core 已声明的资源类型，资源路径必须位于当前 Extension 目录内。Tool contributor 获得的是 owner-scoped registry（所有者受限注册表），即使省略 `owner` 也会自动归属当前 Extension，停止或降级时可完整回滚；尝试冒充其他 owner 会失败。
+
+工具默认以 Provider strict schema 绑定。按 `action` 复用一组可选参数的工具可以在注册时设置
+`metadata={"provider_schema_strict": False}`，让模型看到真实的必填字段，避免严格 schema
+把无关参数也要求为必填。此选项只改变模型接口声明；ToolNode 的 Pydantic 校验、权限与业务
+校验不变。只有布尔值 `False` 生效，未标记工具继续严格绑定；同一图可混合两种声明，检查
+面板展示同一转换结果。不得将用户输入映射到此注册元数据。
 
 Extension 不应 import `src.web_server`、`src.agent.session_manager` 或 `src.workflow.manager` 等内部实现。需要的新能力应先以 Protocol/Facade 添加到 `src.extension_api`。
 
@@ -63,7 +116,7 @@ Core 账号会话属于敏感的产品级内部服务，不是通用 Extension A
 `public-api` Plugin 注入 `account_session`；第三方 Plugin 即使使用相同 ID 或能力声明也不会
 获得该服务。普通 Extension 不应读取、复制或持久化 Core 的访问令牌和续期令牌。
 
-`runtime.workflow_runtime` 只暴露工作流查询、创建任务、运行、停止、任务快照和 Token 汇总；工作流编辑和 Manager 内部状态不属于 Extension API。健康检查返回 `HealthCheckResult`，失败时扩展进入 `degraded`，不会拖垮非严格模式下的 Core。降级扩展的 Prompt Context 与 Session Hook 不会执行。
+`runtime.workflow_runtime` 只暴露工作流与 Agent 定义查询、创建任务、运行、停止、节点重试与跳过、任务快照和 Token 汇总；工作流编辑和 Manager 内部状态不属于 Extension API。健康检查返回 `HealthCheckResult`，失败时扩展进入 `degraded`，不会拖垮非严格模式下的 Core。降级扩展的 Prompt Context 与 Session Hook 不会执行。
 
 Plugin 源文件使用本地资源 ID。Host 会按 Manifest 默认 Prefix 或安装时覆盖值构建
 显式映射和运行快照；不要在代码中自行拼接、裁剪 Prefix。跨资源引用使用：
@@ -81,7 +134,7 @@ runtime.resolve_resource(
 Prompt 正文、脚本正文、Workflow node ID、公开 API 与数据库标识不参与自动改写。
 Prefix 只在最终资源 ID 和 Plugin 详情中弱展示。
 
-只有完成可选 lifecycle、`start()` 和全部健康检查、进入 `running` 后，Host 才注册该 Extension 的 Tool，并开放路由、中间件和资源层。Workflow Node 属于 Core，不是 Plugin Extension API。依赖失败时下游进入 `blocked`；注册阶段的 JSON 语法、section 形状、资源 ID 或 Workflow 冲突在非严格模式下只降级责任 Extension。
+只有完成可选 lifecycle、`start()` 和全部健康检查、进入 `running` 后，Host 才注册该 Extension 的 Tool，并开放路由、会话运行时和资源层。Workflow Node 属于 Core，不是 Plugin Extension API。依赖失败时下游进入 `blocked`；注册阶段的 JSON 语法、section 形状、资源 ID 或 Workflow 冲突在非严格模式下只降级责任 Extension。
 
 Skill/Rule Bundle 与 Script Library 是 Plugin 只读资源。Script Task 会冻结并在执行前
 核验 Plugin revision 和文件摘要。需要修改时发布新的 Plugin commit，不要从运行时
@@ -93,76 +146,82 @@ package、组级 helper 或兄弟脚本；预检会静态拒绝该耦合，Plugi
 
 ## Prompt 与 Session Hooks
 
-Prompt Context Provider 输入 `PromptContextRequest`，输出 `PromptContribution`。
-长期记忆只应写入稳定使用规则；按回合召回的历史记忆进入 `model_context`，不是
-系统提示词。
+Prompt Context Provider 输入 `PromptContextRequest`，输出 `PromptContribution`。它在构建会话的系统提示词时执行，
+只适合放稳定的使用规则。
 
-Session Lifecycle Hook 的 `on_session_end(session)` 用于异步归档。Hook 失败不会阻断 Core shutdown。不要在 shutdown 时用最后几条用户消息直接 retain。
+Session Lifecycle Hook 的 `on_session_end(session)` 用于异步归档。Hook 失败不会阻断 Core shutdown。
 
-## Memory provider 与 scope authorizer
+## 会话运行时
 
-`registrar.add_memory_provider(provider)` 注册供应商无关的长期记忆后端。
-`registrar.add_memory_scope_authorizer(authorizer)` 登记当前 owner 下的可信回调：
+会话运行时让插件用自己的方式执行一轮对话，例如调用使用者本机安装的 CLI。契约在
+`src/extension_api/session_runtime.py`：
 
 ```python
-async def authorize(self, *, external_ref: str, memory_scope: str) -> bool: ...
+registrar.add_session_runtime(SessionRuntimeDeclaration(
+    kind="example-cli",
+    label="Example CLI",
+    capabilities=frozenset({PROMPT_APPEND, TURN_INTERRUPT, SESSION_RESUME}),
+    usage_accounting="subscription",
+    cli="example",
+    execution=DelegatedSessionRuntime(create=ExampleInstance, probe=probe),
+    executables=("example",),
+))
 ```
 
-Core 在自动召回、主动 memory tool、后台 extract/retain 前调用该回调。失败只关闭
-该次记忆动作，不影响前台聊天。后台不得使用前台 grant。契约见
-[memory-contracts.md](memory-contracts.md)。
+| 部分 | 要求 |
+|---|---|
+| `create` | 接收 `(host, startup)` 的实例类型，构造时不启动进程 |
+| `run_turn(content)` | 执行一轮并返回最终正文 |
+| `close()` | 幂等地关闭进程，可能与被取消的 `run_turn` 清理并行 |
+| `probe` | 接收供应商配置和模型名，检查 CLI 是否可用 |
+| `takeover`、`inspect` | 可选，用于终端接管和状态检查 |
+| `capabilities` | 只声明真正支持的能力，常量在同一文件中 |
 
-Agent 通过 `extension_options["<provider-id>"] = {"enabled": true, "scope": "user"}`
-opt-in。缺少可信 `memory_scope` 时不得回退 global bank。主动 tool 通过
-`runtime.get_service("memory")` 访问同一授权服务。
+实例通过 `SessionRuntimeHost` 使用 Core 服务：取得系统提示词和工具桥接的启动参数、发送流式事件、写入展示消息、
+请求审批、记录用量和外部会话 ID、读取中止请求。开始、结束和用量事件由 Core 统一发出。
 
-## Frontend
+失败时抛出 `CliRuntimeError` 或 `CliProviderError`，用 `code` 说明原因，不要把凭据或原始报文放进错误信息。
+插件应只调用厂商的官方程序，不读取它的登录凭据。
 
-`frontend/index.tsx` 默认导出 `FrontendExtension`：
+## 界面
 
-```tsx
-const extension = {
-  id: "example-tools",
-  pages: [{ id: "example", label: "Example", icon: Wrench, component: ExamplePage }],
-};
+插件不能加入需要编译的界面模块。普通配置用 `[settings]` 声明，由 Core 生成表单；需要登录流程或状态总览时，
+用 `[page]` 提供静态页面；需要在顶部显示简短状态时用 `[header_status]`。字段见
+[Plugin Package 规范](plugin-packages.md)和[设置扩展契约](settings-extension-contract.md)。
 
-export default extension;
-```
+## 失败标记 `turn_failures`
 
-Frontend 是 build-time module。新增或删除前端 Extension 后必须重新构建 `web`。
+原生轮次以终止失败结束、且本轮的用户消息仍留在可见记录里时，Core 在这条消息上记一个
+失败标记，历史本身不改。界面据此在原消息旁提示失败。
 
-`extension.id` 必须等于 manifest 的 `frontend`，页面 ID 不得与 Core Tab 或其他 Extension 页面重复。模块仅在后端状态为 `running` 时动态加载；加载或契约校验失败会显示在 Extensions 诊断页，不影响 Core 页面。
+每个标记的字段固定如下：
 
-## 外部解析工具
+| 字段 | 说明 |
+| --- | --- |
+| `failure_id` | 32 位十六进制，生成后不变 |
+| `message_id` | 失败轮次的用户消息 ID |
+| `error` | `{"code", "message"}` 或 `null`。普通失败沿用终止 `error` 事件的安全错误码和文案。没有安全错误码时为 `null` |
+| `tool_started` | 本轮是否已有工具开始执行 |
+| `failed_at` | ISO-8601 UTC 时间 |
 
-Plugin 只通过 `runtime.session_runtime`（`ExtensionSessionRuntime`）的
-`ensure_detached`、`invoke` 与 `resume_tools` 使用 detached conversation；
-不要 import Core 内部 Session 实现，也不要把产品模块回流进 Core。调用方不得把
-`max_turns` 改成传输重试开关；当前 Agent Definition 的 `max_turns` 保持原值。
+不记标记的情况：用户停止或取消；输入未被接收
+（`input_not_received`）；递归上限、内容安全与内容过滤的中断；用户消息已不在可见
+记录里。标记靠本轮的输入回执定位用户消息，所以只在开启检查点的会话里产生。
+关闭检查点的交互主会话用 `failed_turns`（整轮回滚后可一键重试）。
 
-需要浏览器批准或其他异步决策的工具应返回 Core 的 pending tool resolution
-标记。Core 会保留原始 Assistant `tool_call_id`、停止 `tools → llm` 路由并冷存储
-detached session；标记本身不会写入模型上下文，也不会发出 `tool_end`。Extension
-取得最终结果后必须通过 `ExtensionSessionRuntime.resume_tools()` 一次性解析当前轮次的全部 pending ID。Core 随后写入与原调用匹配的
-ToolMessage 并继续同一模型轮次，不得用新 HumanMessage 或 SystemMessage 模拟工具结果。
+同一条消息再次失败时，用新的 `failure_id` 替换原标记。只有同一回合从检查点
+继续并成功完成时才删除该消息的标记，被中断或又进入工具等待都不算完成；删除发生在本次调用的 `chain_end` 组装之前。放弃未完成轮次、
+之后新消息的成功或失败都不影响已有标记。回退删掉的消息连同其标记一起移除；分叉出的
+新会话从空列表开始。每个会话最多保留最近 20 条。
 
-`invoke()` 在供应商失败时必须把异常传播给 Plugin，不得把上一轮 assistant 正文当成
-成功结果。公开 `error` 事件只携带安全文案和结构化 `provider_error_code`
-（`provider_quota_exhausted`、`provider_auth_failed`、`provider_permission_denied`、
-`provider_bad_request`），不得回传原始供应商报文。调用被取消时，Core 会把持久状态从
-`streaming` 结算为终态，并释放 listener/consumer，避免会话卡在流式中。
+标记随会话保存，并在三处下发：
 
-`resume_tools(session_id, resolutions, event_callback, invocation_context)` 的调用
-形状保持不变。工具结果一旦被接受，会作为 `accepted_tool_resume` 批次持久化；其中
-只保存 canonical JSON 结果、tool_call_id、工具名、run_id 和剩余轮次，不保存
-`invocation_context` 或 grant 等短期凭据。同一组精确 resolutions 在模型后续失败、
-调用方在新工具启动前取消或冷加载后可以安全续答：已写入的 ToolMessage 不会重复
-追加。最终 assistant 结果或下一组 pending 审批已落盘但响应丢失时，原批次重放
-对应结果或 `tool_pending` 事件，不再 invoke。下一组工具结果被接受后才替换旧批次，
-不允许把两组结果混合提交。结果接收和终态检查点必须严格落盘后才能继续执行或交付。
-续答执行期间预先保存不可恢复标记；受控失败且尚未启动新工具时才恢复可续答状态。
-若进程在执行期间退出，或新工具启动后取消或失败，不能证明副作用状态时拒绝再次
-resume，并保留原会话记录，不能通过 ensure 隐式删除并重建会话。
+- 订阅会话流得到的 `snapshot` 总是带 `turn_failures`，没有标记时为 `[]`。
+- 终止 `error` 事件与随后的 `chain_end` 带 `turn_failures`。`stream_end` 不带。
+
+消费规则：事件里缺少 `turn_failures` 键时保留客户端现有列表；带了这个键（包括 `[]`）
+就用它整体替换现有列表。`tests/fixtures/conversation_feed/` 中的
+`kept_input_failed_turn.json` 是这项能力的消息样本。
 
 ## 验证
 
@@ -173,13 +232,4 @@ resume，并保留原会话记录，不能通过 ensure 隐式删除并重建会
 3. Extension 的数据库、网络或外部服务不可用时状态为 `degraded`，Core 仍可运行。
 4. 所有资源 ID 无冲突。
 5. Extension 关闭或降级时，历史 Workflow 可读但所有写入和执行入口返回不可用。
-6. `python -m pytest -q`、`npm run lint`、`npm run test:extensions` 与 `npm run build` 通过。
-
-
-## Optional persistent workspace integration
-
-Core exposes `add_workspace_provider` / `add_workspace_scope_authorizer` and the
-`workspace` public runtime service. This integration defaults off and requires a
-healthy active provider plus explicit Agent opt-in; it does not change coding-tool
-permissions. See [workspace contracts](workspace-contracts.md) for the storage,
-authorization, versioned commit, context loading and materialization interfaces.
+6. `python -m pytest -q` 通过。

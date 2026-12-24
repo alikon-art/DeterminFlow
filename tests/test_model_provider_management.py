@@ -39,6 +39,37 @@ def _client(
     return TestClient(app), manager
 
 
+def test_model_catalog_exposes_family_controls_with_shared_provider(tmp_path, monkeypatch):
+    families = ["deepseek", "mimo", "qwen", "glm", "minimax", "kimi"]
+    client, manager = _client(tmp_path, monkeypatch, providers={
+        "relay": {
+            "name": "Shared relay",
+            "provider_type": "openai_compatible",
+            "base_url": "https://relay.example.test/v1",
+            "models": families,
+            "models_config": {family: {"provider_type": family} for family in families},
+        },
+    })
+    response = client.get("/api/models/all")
+    assert response.status_code == 200
+    models = {item["model_name"]: item for item in response.json()["models"]}
+    assert manager.get_provider_capabilities("relay")["reasoning_efforts"] == []
+    for family, efforts in {
+        "deepseek": ["low", "high", "max"], "qwen": ["low", "medium", "xhigh"],
+        "glm": ["low", "high", "max"], "kimi": ["low", "high", "max"],
+        "mimo": [], "minimax": [],
+    }.items():
+        model = models[family]
+        assert model["provider_type"] == family
+        assert model["reasoning_efforts"] == efforts
+        if efforts:
+            assert model["reasoning_control"]["field"] == "reasoning_effort"
+            assert model["model_params"]["reasoning_effort"]["options"] == efforts
+        else:
+            assert model["reasoning_control"] is None
+            assert "reasoning_effort" not in model["model_params"]
+
+
 def _managed_provider() -> dict:
     return {
         "name": "DeterminFlow 公益模型",
@@ -163,3 +194,35 @@ def test_managed_provider_becomes_user_mutable_when_plugin_is_disabled(
     removed = client.delete("/api/model-providers/determinflow-public")
     assert removed.status_code == 200
     assert manager.get_provider("determinflow-public") is None
+
+
+def test_upstream_error_messages_round_trip_through_the_provider_api(tmp_path, monkeypatch) -> None:
+    client, _ = _client(tmp_path, monkeypatch)
+    url = "/api/model-providers/relay"
+
+    def stored():
+        saved = json.loads((tmp_path / "models_config.json").read_text(encoding="utf-8"))
+        listed = client.get("/api/model-providers").json()["providers"]["relay"]
+        assert listed.get("upstream_error_messages") == saved["providers"]["relay"].get("upstream_error_messages")
+        return listed.get("upstream_error_messages")
+
+    payload = {
+        "provider_id": "relay", "name": "Relay", "provider_type": "openai_compatible",
+        "base_url": "https://relay.example.test/v1", "models": ["public-model"],
+    }
+    rejected = client.post("/api/model-providers", json={**payload, "upstream_error_messages": {"": "提示"}})
+    assert rejected.status_code == 400
+    created = client.post("/api/model-providers", json={
+        **payload, "upstream_error_messages": {"Insufficient-User-Quota": " 公共额度用完了 ", "other": "其他"},
+    })
+    assert created.status_code == 200
+    assert stored() == {"insufficient_user_quota": "公共额度用完了", "other": "其他"}
+
+    assert client.put(url, json={"upstream_error_messages": {"Pre-Consume": " 今日额度已用完 "}}).status_code == 200
+    assert stored() == {"pre_consume": "今日额度已用完"}
+    assert client.put(url, json={"name": "Renamed"}).status_code == 200
+    assert stored() == {"pre_consume": "今日额度已用完"}
+    assert client.put(url, json={"upstream_error_messages": {"code": " "}}).status_code == 400
+    assert stored() == {"pre_consume": "今日额度已用完"}
+    assert client.put(url, json={"upstream_error_messages": {}}).status_code == 200
+    assert stored() == {}

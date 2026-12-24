@@ -167,6 +167,41 @@ def test_index_rebuild_fails_closed_on_unreadable_history(tmp_path: Path) -> Non
         ActiveTaskIndex(workflows_dir).ensure_ready()
 
 
+def test_rebuild_excludes_both_reserved_sidecars_and_tracks_the_real_task(tmp_path):
+    workflows = tmp_path / "data" / "workflows"
+    tasks = workflows / "wf-1" / "tasks"
+    active = WorkflowTask(workflow_id="wf-1", task_id="task-1", status="running")
+    write_task_state_file(tasks / "task-1.json", active.to_dict())
+    for suffix in ("memory-grant", "meter"):
+        (tasks / f"task-1.{suffix}.json").write_text('{"metadata":"synthetic"}')
+    refs = ActiveTaskIndex(workflows).refs()
+    assert [(ref.workflow_id, ref.task_id) for ref in refs] == [("wf-1", "task-1")]
+
+
+@pytest.mark.parametrize("name,content", [
+    ("task-1.json", "{}"), ("task-1.json", "{"),
+    ("task-1.other.json", "{}"), ("task-1.meter.extra.json", "{}"),
+])
+def test_rebuild_does_not_skip_unknown_or_damaged_tasks(tmp_path, name, content):
+    workflows = tmp_path / "data" / "workflows"
+    tasks = workflows / "wf-1" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / name).write_text(content)
+    with pytest.raises(ActiveTaskIndexError):
+        ActiveTaskIndex(workflows).ensure_ready()
+
+
+def test_rebuild_rejects_symlink_even_with_reserved_sidecar_name(tmp_path):
+    workflows = tmp_path / "data" / "workflows"
+    tasks = workflows / "wf-1" / "tasks"
+    tasks.mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    (tasks / "task-1.meter.json").symlink_to(outside)
+    with pytest.raises(ActiveTaskIndexError, match="unsafe Workflow Task"):
+        ActiveTaskIndex(workflows).ensure_ready()
+
+
 def test_failed_task_is_reassigned_lazily_for_manual_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

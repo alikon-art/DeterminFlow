@@ -113,6 +113,7 @@ def test_prepares_namespaced_resources_without_modifying_plugin_source(
             "skills": {
                 "craft": {
                     "group_ids": ["writers", "default"],
+                    "agent_types": ["writer", "main"],
                     "auto_inject": True,
                 }
             },
@@ -120,6 +121,7 @@ def test_prepares_namespaced_resources_without_modifying_plugin_source(
                 "craft": {
                     "enabled": True,
                     "priority": 70,
+                    "agent_types": ["writer", "main"],
                     "auto_inject": True,
                     "workflow_only": False,
                 }
@@ -279,9 +281,13 @@ def test_prepares_namespaced_resources_without_modifying_plugin_source(
     )
     assert prepared_skills["skills"]["demo-craft"] == {
         "group_ids": ["demo-writers", "default"],
+        "agent_types": ["demo-writer", "main"],
         "auto_inject": True,
     }
     assert prepared_skills["skill_configs"]["demo-craft"]["auto_inject"] is True
+    assert prepared_skills["skill_configs"]["demo-craft"]["agent_types"] == [
+        "demo-writer", "main"
+    ]
 
     base_skills = tmp_path / "config" / "skills_config.json"
     _write_json(

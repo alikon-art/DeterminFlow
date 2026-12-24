@@ -2,24 +2,23 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import re
 from contextlib import asynccontextmanager
 from typing import Any
 
 from src.agent.session import AgentSession
-from src.config import WORKFLOWS_DIR
+from src.config import terminal_enabled
+from src.storage_retention.units import SAFE_ID_PATTERN, TASK_TERMINAL_STATUSES
 
 logger = logging.getLogger(__name__)
 
-_TASK_TERMINAL_STATUSES = {"completed", "failed", "stopped", "cancelled"}
-_SAFE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+_TASK_TERMINAL_STATUSES = TASK_TERMINAL_STATUSES
+_SAFE_ID_PATTERN = SAFE_ID_PATTERN
 _HISTORICAL_CONVERSATION_PROFILE = "historical_conversation"
 
 
 class SessionRehydrationMixin:
-    """把已完成的 Workflow Agent Session 恢复为独立历史续聊。"""
+    """重新激活独立历史 SID；原 Workflow 会话始终保留执行归属。"""
 
     sessions: dict[str, AgentSession]
     _session_catalog: Any
@@ -27,37 +26,12 @@ class SessionRehydrationMixin:
     _historical_runtime_locks: dict[str, asyncio.Lock]
 
     def can_rehydrate_session(self, session: AgentSession) -> bool:
-        """终态 Workflow Node 可以升级为独立交互续聊。"""
+        """Only an independent history SID may activate an interactive graph."""
         profile = getattr(session, "lifecycle_profile", "task")
-        if session.session_type != "sub" or session.status != "completed":
+        if getattr(session, "runtime_kind", "native") != "native" or session.session_type != "sub" or session.status != "completed":
             return False
-        if profile == _HISTORICAL_CONVERSATION_PROFILE:
-            return True
-        if getattr(session, "runtime_scope", "interactive") != "workflow":
-            return False
-        return self._workflow_task_is_terminal_for_rehydrate(session)
-
-    @staticmethod
-    def _workflow_task_is_terminal_for_rehydrate(session: AgentSession) -> bool:
-        """首次升级前 fail-closed 核验原 Workflow Task 已进入终态。"""
-        workflow_id = session.workflow_id
-        task_id = session.task_id
-        if (
-            not workflow_id
-            or not task_id
-            or not _SAFE_ID_PATTERN.fullmatch(workflow_id)
-            or not _SAFE_ID_PATTERN.fullmatch(task_id)
-        ):
-            return False
-        task_file = WORKFLOWS_DIR / workflow_id / "tasks" / f"{task_id}.json"
-        try:
-            task_data = json.loads(task_file.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, UnicodeError, TypeError, ValueError):
-            return False
-        return (
-            isinstance(task_data, dict)
-            and task_data.get("status") in _TASK_TERMINAL_STATUSES
-        )
+        from src.agent.checkpoint_branch_runtime import workflow_history_source
+        return profile == _HISTORICAL_CONVERSATION_PROFILE and not workflow_history_source(session)
 
     async def _rehydrate_historical_session(
         self,
@@ -83,13 +57,17 @@ class SessionRehydrationMixin:
                 f"历史会话 {session.session_id} 缺少已冻结模型，无法按需恢复"
             )
 
+        from src.agent.session_scope import is_interactive_delegated_sub
         tools = assembler.build(
             session.agent_type,
+            session_type="sub" if session.session_type == "sub" else "main",
+            interactive_sub=is_interactive_delegated_sub(session),
             is_workflow_node=False,
             agent_definition=agent_def,
             workspace_path=session.workspace_path or "",
             enable_complete_node_task=False,
             enable_reject_upstream=False,
+            **({"session": session} if terminal_enabled() else {}),
         )
         llm = create_llm(
             model_override=session.model_id,
@@ -115,6 +93,8 @@ class SessionRehydrationMixin:
             session.lifecycle_profile = previous_profile
             await session.stop_consumer()
             session.compiled_graph = None
+            session._checkpoint_graph_builder = None
+            session._checkpoint_saver = None
             session.tools = []
             self._cold_session_lru[session.session_id] = None
             self._session_catalog.upsert_session(session)
@@ -129,20 +109,19 @@ class SessionRehydrationMixin:
             return
         await session.stop_consumer()
         try:
-            await session.async_save(force=True, strict=True)
+            from src.agent.session_final_save import final_runtime_save
+            await final_runtime_save(session, detach=lambda: self.detach_saved_runtime_session(
+                session.session_id, expected_session=session, clear_events=False,
+            ))
         except Exception:
             session.start_consumer()
             logger.exception("历史续聊保存失败，保留热驻留: %s", session.session_id)
             return
 
-        from src.agent.session import _persistence_manager
-
         session.compiled_graph = None
+        session._checkpoint_graph_builder = None
+        session._checkpoint_saver = None
         session.tools = []
-        self._session_catalog.upsert_session(session)
-        self.sessions.pop(session.session_id, None)
-        self._cold_session_lru.pop(session.session_id, None)
-        _persistence_manager.unregister(session.session_id)
 
     @asynccontextmanager
     async def session_runtime(self, session_id: str):
@@ -151,6 +130,19 @@ class SessionRehydrationMixin:
         if session is None:
             yield None
             return
+        from src.agent.checkpoint_branch_access import assert_branch_entry
+        from src.session_runtime.activation import prepare_turn_entry
+        assert_branch_entry(session)
+        if getattr(session, "runtime_kind", "native") != "native":
+            yield await prepare_turn_entry(session)
+            return
+        from src.session_runtime.availability import check_saved_native_model
+        check_saved_native_model(session)
+        from src.agent.checkpoint_branch_runtime import workflow_history_source
+        if workflow_history_source(session):
+            from src.agent.checkpoint_branches import branch_error
+            raise branch_error("工作流原会话只能通过历史分叉继续", code="workflow_history_fork_required")
+        await session.refresh_checkpoint_projection(persist=False)
         managed = (
             session.lifecycle_profile == _HISTORICAL_CONVERSATION_PROFILE
             or (

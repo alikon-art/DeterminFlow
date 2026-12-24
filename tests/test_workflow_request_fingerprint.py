@@ -274,8 +274,12 @@ def test_workflow_sub_session_sends_stable_fingerprint_and_chat_does_not(
             task_id=_IDENTITY["task_id"],
             node_id=_IDENTITY["node_id"],
             input_snapshot=_IDENTITY["input_snapshot"],
-            model_params_override=_IDENTITY["model_params"],
+            disable_compression=True,
         )
+        # 压缩器沿用会话的路由身份和压缩开关。
+        first_session = manager.sessions[first["session_id"]]
+        assert first_session.request_fingerprint == _fingerprint()
+        assert first_session.disable_compression is True
         retried = await _create_and_drain_sub_session(
             manager,
             task_description="Write the chapter now",
@@ -286,7 +290,6 @@ def test_workflow_sub_session_sends_stable_fingerprint_and_chat_does_not(
             task_id=_IDENTITY["task_id"],
             node_id=_IDENTITY["node_id"],
             input_snapshot=_IDENTITY["input_snapshot"],
-            model_params_override=_IDENTITY["model_params"],
         )
         chat = await _create_and_drain_sub_session(
             manager,
@@ -294,6 +297,9 @@ def test_workflow_sub_session_sends_stable_fingerprint_and_chat_does_not(
             custom_prompt="custom prompt must not leak",
             agent_type="writer",
         )
+        chat_session = manager.sessions[chat["session_id"]]
+        assert chat_session.request_fingerprint is None
+        assert chat_session.disable_compression is False
         other_node = await _create_and_drain_sub_session(
             manager,
             task_description="Write the chapter now",
@@ -304,7 +310,6 @@ def test_workflow_sub_session_sends_stable_fingerprint_and_chat_does_not(
             task_id=_IDENTITY["task_id"],
             node_id="reviewer",
             input_snapshot=_IDENTITY["input_snapshot"],
-            model_params_override=_IDENTITY["model_params"],
         )
         other_input = await _create_and_drain_sub_session(
             manager,
@@ -316,7 +321,6 @@ def test_workflow_sub_session_sends_stable_fingerprint_and_chat_does_not(
             task_id=_IDENTITY["task_id"],
             node_id=_IDENTITY["node_id"],
             input_snapshot={"topic": "other-topic"},
-            model_params_override=_IDENTITY["model_params"],
         )
         return first, retried, chat, other_node, other_input
 
@@ -356,6 +360,7 @@ def test_agent_node_passes_frozen_input_snapshot_not_prompt_text():
         agent_type="writer",
         first_message="Write {{topic}}",
         system_prompt_template="Stay in character",
+        disable_compression=True,
     )
     state = NodeExecutionState(
         node_id="writer",
@@ -376,8 +381,113 @@ def test_agent_node_passes_frozen_input_snapshot_not_prompt_text():
     )
 
     assert captured["is_workflow_node"] is True
+    assert captured["disable_compression"] is True
     assert captured["input_snapshot"] == {"topic": "frozen-topic"}
     assert captured["task_description"] == "Write frozen-topic"
     assert captured["custom_prompt"] == "Stay in character"
     assert "input_snapshot" in captured
     assert captured["custom_prompt"] not in json.dumps(captured["input_snapshot"])
+
+
+# --- Merged from test_workflow_retry_context.py ---
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from src.workflow.definition import WorkflowDef, WorkflowNode
+from src.workflow.failure_policy import prepare_node_retry, begin_node_attempt
+from src.workflow.nodes.agent import AgentNode
+from src.workflow.nodes.base import NodeContext
+from src.workflow.retry_context import capture_rejected_output, append_validation_retry
+from src.workflow.runtime_models import NodeExecutionState, _node_state_from_dict, _node_state_to_dict
+
+
+def node(**kwargs):
+    return WorkflowNode(id="writer", node_type="agent", first_message="generate",
+                        node_params={"retry_with_output": True}, **kwargs)
+
+
+def test_rejected_candidate_survives_retraction_checkpoint_and_retry(tmp_path):
+    output = tmp_path / "candidate.json"
+    original = '{"keep":"unchanged {{unbound}}","status":"wrong"}'
+    output.write_text(original)
+    state = NodeExecutionState(node_id="writer", status="failed", attempt_count=1,
+                               outputs={"_output_file": str(output)}, input_snapshot={"x": "frozen"})
+    state.output_retry_context = capture_rejected_output(node(), state, tmp_path, "[invalid_enum] $.status")
+    output.unlink()
+    state = _node_state_from_dict(json.loads(json.dumps(_node_state_to_dict(state))))
+    state = prepare_node_retry(state, trigger="auto_retry")
+    assert state.outputs == {}
+    state = begin_node_attempt(state, started_at="now")
+    message = append_validation_retry("generate", node(), state)
+    assert original in json.loads(message.split("\n")[4])["candidate"]
+    assert "{{unbound}}" in message
+    assert state.automatic_retry_count == 1
+    assert state.attempt_count == 2
+    assert state.input_snapshot == {"x": "frozen"}
+
+
+@pytest.mark.parametrize("trigger,attempt", [("initial", 2), ("auto_retry", 3)])
+def test_stale_or_previous_loop_candidate_is_not_injected(trigger, attempt):
+    state = NodeExecutionState(attempt_count=attempt, next_attempt_trigger=trigger,
+        output_retry_context={"attempt": 1, "text": "old", "reason": "bad"})
+    assert append_validation_retry("generate", node(), state) == "generate"
+
+
+def test_rejected_output_cannot_read_outside_workspace(tmp_path):
+    workspace = tmp_path / "book"
+    workspace.mkdir()
+    private = tmp_path / "other.json"
+    private.write_text("outside")
+    state = NodeExecutionState(attempt_count=1, outputs={"_output_file": str(private)})
+    assert capture_rejected_output(node(), state, workspace, "error")["text"] == ""
+    state.outputs["_output_file"] = str(workspace / "link.json")
+    (workspace / "link.json").symlink_to(private)
+    assert capture_rejected_output(node(), state, workspace, "error")["text"] == ""
+
+
+def test_existing_nodes_keep_legacy_behavior(tmp_path):
+    legacy = WorkflowNode(id="legacy", node_type="agent")
+    state = NodeExecutionState(attempt_count=1, outputs={"out": "bad"})
+    assert capture_rejected_output(legacy, state, tmp_path, "bad") == {}
+
+
+def test_invalid_json_candidate_is_private_and_appended_without_template_expansion(tmp_path):
+    class SessionManager:
+        def __init__(self):
+            self.sessions = {}
+            self.messages = []
+
+        async def create_sub_session(self, **kwargs):
+            self.messages.append(kwargs["task_description"])
+            sid = f"s{len(self.messages)}"
+            self.sessions[sid] = SimpleNamespace(
+                record=[{"type": "assistant", "content": '{"value":"{{unbound}}'}],
+                get_cumulative_token_usage=lambda: None,
+            )
+            kwargs["on_auto_complete"](sid, "done", "success", "")
+            return {"success": True, "session_id": sid}
+
+    writer = node(save_output_to_file=True, output_file_path="out.json")
+    manager = SessionManager()
+    state = NodeExecutionState(node_id="writer", attempt_count=1)
+
+    def run():
+        return asyncio.run(AgentNode().execute(NodeContext(
+            definition=WorkflowDef(workflow_id="wf", nodes=[writer]),
+            node_def=writer, node_state=state, session_manager=manager, shared_ws=tmp_path)))
+
+    result = run()
+    assert result.status == "failed"
+    assert "invalid_json" in result.error
+    assert result.outputs == {}
+    assert not (tmp_path / "out.json").exists()
+    state.output_retry_context = result.output_retry_context
+    state.attempt_count = 2
+    state.next_attempt_trigger = "auto_retry"
+    run()
+    assert "输出校验修复" not in manager.messages[0]
+    assert "invalid_json" in manager.messages[1]
+    assert "{{unbound}}" in manager.messages[1]

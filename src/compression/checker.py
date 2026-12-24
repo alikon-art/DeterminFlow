@@ -15,7 +15,7 @@ from langchain_core.messages import BaseMessage, SystemMessage, AIMessage, ToolM
 from .config import get_compression_config_manager
 from .utils import estimate_messages_tokens
 from src.core.model_manager import DEFAULT_MAX_CONTEXT_TOKENS, get_model_manager
-from src.core.utils import estimate_tokens
+from src.core.token_count import apply_coefficient, coefficient_for, count_message
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ class CompressionStrategy(Enum):
 
 class CompressionDecision:
     """压缩决策结果"""
-
+    
     def __init__(
         self,
         strategy: CompressionStrategy,
@@ -40,7 +40,7 @@ class CompressionDecision:
         self.strategy = strategy
         self.reason = reason
         self.details = details or {}
-
+    
     def __repr__(self):
         return f"CompressionDecision(strategy={self.strategy.value}, reason={self.reason})"
 
@@ -48,17 +48,17 @@ class CompressionDecision:
 class CompressionChecker:
     """
     压缩检查器 - 决策引擎
-
+    
     职责：
     1. 检查是否需要压缩
     2. 选择压缩策略
     3. 提供决策详情
     """
-
+    
     def __init__(self):
         self.config_manager = get_compression_config_manager()
         self.model_manager = get_model_manager()
-
+    
     def pre_check(
         self,
         messages: List[BaseMessage],
@@ -66,11 +66,11 @@ class CompressionChecker:
     ) -> CompressionDecision:
         """
         API调用前检查
-
+        
         Args:
             messages: 当前消息列表
             model_override: 模型覆盖，格式 "provider_id:model_name"
-
+            
         Returns:
             压缩决策结果
         """
@@ -80,7 +80,7 @@ class CompressionChecker:
                 strategy=CompressionStrategy.NONE,
                 reason="压缩功能已禁用"
             )
-
+        
         micro_decision = self.micro_check(
             messages=messages,
             model_override=model_override,
@@ -112,19 +112,19 @@ class CompressionChecker:
         micro_config = self.config_manager.get_micro_compact_config()
 
         tool_result_count = self._count_tool_results(messages)
-        tool_result_tokens = self._estimate_tool_result_tokens(messages)
+        tool_result_tokens = self._estimate_tool_result_tokens(messages, model_override)
         tool_result_ratio = tool_result_tokens / max_context_tokens if max_context_tokens > 0 else 0
         max_tool_results = micro_config.get("maxToolResults", 15)
         tool_result_token_ratio = micro_config.get("toolResultTokenRatio", 0.40)
         keep_recent = micro_config.get("keepRecentToolResults", 5)
         tool_messages = [msg for msg in messages if isinstance(msg, ToolMessage)]
         historical = tool_messages[:-keep_recent] if keep_recent > 0 else tool_messages
+        coefficient = coefficient_for(model_override)
         oversized_historical = sum(
             1
             for msg in historical
-            if estimate_tokens(
-                msg.content if isinstance(msg.content, str) else str(msg.content or "")
-            ) > max_context_tokens * tool_result_token_ratio
+            if apply_coefficient(count_message(msg), coefficient)
+            > max_context_tokens * tool_result_token_ratio
         )
         dense_tool_history = (
             tool_result_count > max_tool_results
@@ -198,7 +198,7 @@ class CompressionChecker:
         """按现有启发式判断请求是否仍超过模型声明的硬窗口。"""
         stats = self.get_context_stats(messages, model_override)
         return stats["current_tokens"] > stats["max_tokens"]
-
+    
     def error_check(
         self,
         error: Exception,
@@ -206,16 +206,16 @@ class CompressionChecker:
     ) -> CompressionDecision:
         """
         错误捕获检查
-
+        
         Args:
             error: API错误
             messages: 当前消息列表
-
+            
         Returns:
             压缩决策结果
         """
         error_str = str(error).lower()
-
+        
         # 检查是否是上下文超限错误
         if any(keyword in error_str for keyword in [
             "413",
@@ -234,18 +234,22 @@ class CompressionChecker:
                     "message_count": len(messages),
                 }
             )
-
+        
         # 其他错误不触发压缩
         return CompressionDecision(
             strategy=CompressionStrategy.NONE,
             reason=f"非上下文超限错误: {error}",
             details={"error": str(error)}
         )
-
-    def _estimate_messages_tokens(self, messages: List[BaseMessage]) -> int:
-        """估算消息列表的token数（不含 SystemMessage，含 tool_calls）"""
-        return estimate_messages_tokens(messages, include_system=False, include_tool_calls=True)
-
+    
+    def _estimate_messages_tokens(
+        self,
+        messages: List[BaseMessage],
+        model_override: str | None = None,
+    ) -> int:
+        """估算实际发送的消息列表 token 数（含 SystemMessage 与 tool_calls，中位系数）。"""
+        return estimate_messages_tokens(messages, model=model_override)
+    
     def _count_tool_results(self, messages: List[BaseMessage]) -> int:
         """统计工具结果数量"""
         count = 0
@@ -253,16 +257,16 @@ class CompressionChecker:
             if isinstance(msg, ToolMessage):
                 count += 1
         return count
-
-    def _estimate_tool_result_tokens(self, messages: List[BaseMessage]) -> int:
+    
+    def _estimate_tool_result_tokens(
+        self,
+        messages: List[BaseMessage],
+        model_override: str | None = None,
+    ) -> int:
         """估算工具结果的token数"""
-        total_tokens = 0
-        for msg in messages:
-            if isinstance(msg, ToolMessage):
-                content = msg.content if isinstance(msg.content, str) else str(msg.content)
-                total_tokens += estimate_tokens(content)
-        return total_tokens
-
+        raw = sum(count_message(msg) for msg in messages if isinstance(msg, ToolMessage))
+        return apply_coefficient(raw, coefficient_for(model_override))
+    
     def get_context_stats(
         self,
         messages: List[BaseMessage],
@@ -270,11 +274,11 @@ class CompressionChecker:
     ) -> Dict[str, Any]:
         """
         获取上下文统计信息
-
+        
         Args:
             messages: 当前消息列表
             model_override: 模型覆盖
-
+            
         Returns:
             统计信息字典
         """
@@ -282,13 +286,13 @@ class CompressionChecker:
         max_context_tokens = model_info.get(
             "maxContextTokens", DEFAULT_MAX_CONTEXT_TOKENS
         )
-
-        current_tokens = self._estimate_messages_tokens(messages)
+        
+        current_tokens = self._estimate_messages_tokens(messages, model_override)
         usage_ratio = current_tokens / max_context_tokens if max_context_tokens > 0 else 0
-
+        
         tool_result_count = self._count_tool_results(messages)
-        tool_result_tokens = self._estimate_tool_result_tokens(messages)
-
+        tool_result_tokens = self._estimate_tool_result_tokens(messages, model_override)
+        
         return {
             "current_tokens": current_tokens,
             "max_tokens": max_context_tokens,

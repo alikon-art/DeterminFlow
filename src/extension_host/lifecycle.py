@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
+from src.core.process_groups import terminate_process_tree
+
 
 DEFAULT_LIFECYCLE_TIMEOUT_SECONDS = 300.0
 LIFECYCLE_PLACEHOLDERS = frozenset({
@@ -371,7 +373,8 @@ async def _terminate_process(process: asyncio.subprocess.Process) -> None:
         if os.name == "posix":
             os.killpg(process.pid, 9)
         else:
-            process.kill()
+            # Without process groups, take down the command's descendants too.
+            await terminate_process_tree(process)
     except ProcessLookupError:
         pass
     await process.wait()

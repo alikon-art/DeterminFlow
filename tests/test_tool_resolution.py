@@ -12,7 +12,7 @@ from src.core.tool_resolution import (
 def test_pending_tool_resolution_routes_graph_to_end_without_exposing_content():
     message = pending_tool_resolution(
         tool_call_id="call-write-1",
-        name="novelbuilt_chapters",
+        name="example_chapters",
         metadata={"action_id": "action-1"},
     )
 
@@ -28,7 +28,7 @@ def test_normal_tool_result_routes_back_to_llm():
     message = ToolMessage(
         content='{"ok":true}',
         tool_call_id="call-read-1",
-        name="novelbuilt_books",
+        name="example_books",
     )
 
     assert pending_tool_resolution_metadata(message) is None

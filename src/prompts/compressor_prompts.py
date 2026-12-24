@@ -6,7 +6,6 @@ Compressor Agent 提示词组装逻辑
 """
 from typing import Any
 
-from src.core.utils import estimate_tokens
 
 from .sections import PromptSection, dump_sections
 

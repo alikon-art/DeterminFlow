@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
@@ -29,9 +30,9 @@ from src.extension_api.registrar import (
     ExtensionRegistrar,
     OwnedPath,
 )
+from src.session_runtime.registry import SessionRuntimeRegistry
 from src.plugin_system import (
     PluginStore,
-    ProcessManager,
     install_applied_plugin_requirements,
 )
 
@@ -45,7 +46,6 @@ from .plugin_config import (
     settings_environment,
 )
 from .plugin_management import PluginManagement
-from .process_adapter import start_manifest_processes
 from .resource_ids import ResourceIdResolver
 from .resource_preparation import (
     build_plugin_resource_plan,
@@ -56,7 +56,6 @@ from .runtime_failure import (
     RuntimeStartBlocked,
     cleanup_blocked_start,
     ensure_runtime_start_allowed,
-    handle_managed_process_exit,
     reload_runtime_resource_managers,
 )
 from .source_config import load_plugin_sources
@@ -66,49 +65,27 @@ from .executor_plane import ExtensionExecutorPlaneMixin
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_RESOURCE_TYPES = SUPPORTED_RESOURCE_TYPES
-_ENTRY_POINT_GROUPS = ("determinflow.extensions", "ai_company.extensions")
+from .manager_registration import (
+    EXTENSION_BLOCKED,
+    EXTENSION_DEGRADED,
+    EXTENSION_DISABLED,
+    EXTENSION_DISCOVERED,
+    EXTENSION_LOADED,
+    EXTENSION_MISSING,
+    EXTENSION_RUNNING,
+    EXTENSION_STARTING,
+    ExtensionManagerRegistrationMixin,
+    _ENTRY_POINT_GROUPS,
+    _JSON_RESOURCE_SCHEMAS,
+    _ResourceOnlyExtension,
+    _SUPPORTED_RESOURCE_TYPES,
+)
 
 
-EXTENSION_DISABLED = "disabled"
-EXTENSION_DISCOVERED = "discovered"
-EXTENSION_LOADED = "loaded"
-EXTENSION_STARTING = "starting"
-EXTENSION_RUNNING = "running"
-EXTENSION_DEGRADED = "degraded"
-EXTENSION_BLOCKED = "blocked"
-EXTENSION_MISSING = "missing"
-
-_JSON_RESOURCE_SCHEMAS = {
-    "agents": ("agents_config.json", ("agents",), ()),
-    "prompts": ("prompts_config.json", ("agents",), ()),
-    "skills": (
-        "skills_config.json",
-        ("skills", "skill_configs"),
-        ("groups",),
-    ),
-    "rules": (
-        "rules_config.json",
-        ("rules", "rule_configs"),
-        ("groups",),
-    ),
-    "preset_phrases": ("preset_phrases.json", (), ("phrases",)),
-}
-class _ResourceOnlyExtension:
-    def __init__(self, manifest: ExtensionManifest):
-        self.manifest = manifest
-
-    def register(self, registrar: ExtensionRegistrar) -> None:
-        return None
-
-    async def start(self, runtime: CoreRuntime) -> None:
-        return None
-
-    async def stop(self) -> None:
-        return None
-
-
-class ExtensionManager(ExtensionExecutorPlaneMixin):
+class ExtensionManager(
+    ExtensionManagerRegistrationMixin,
+    ExtensionExecutorPlaneMixin,
+):
     """Owns discovery, dependency ordering, registration and lifecycle."""
 
     def __init__(
@@ -122,8 +99,6 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
         discover_entry_points: bool = True,
         plugins_dir: Path | None = None,
         plugin_store: PluginStore | None = None,
-        process_manager: ProcessManager | None = None,
-        plugin_logs_dir: Path | None = None,
         reuse_prepared_resources: bool = False,
     ):
         self._reuse_prepared_resources = reuse_prepared_resources
@@ -174,10 +149,8 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
         self.plugin_data_dir = self.plugins_dir / "data"
         self.plugin_runtime_resources_dir = self.plugins_dir / "runtime-resources"
         self.resource_resolver = ResourceIdResolver()
-        self.process_manager = process_manager or ProcessManager(
-            plugin_logs_dir or self.base_dir / "logs" / "plugins"
-        )
         self.contributions = ExtensionContributions()
+        self.session_runtime_registry = SessionRuntimeRegistry(owner_is_running=self.is_running)
         self._manifests: dict[str, ExtensionManifest] = {}
         self._extensions: dict[str, Any] = {}
         self._entry_points: dict[str, Any] = {}
@@ -186,17 +159,13 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
         self._runtime: CoreRuntime | None = None
         self._registered_tool_owners: set[str] = set()
         self._started_extensions: set[str] = set()
-        self._starting_extensions: dict[str, asyncio.Event] = {}
-        self._degrading_extensions: set[str] = set()
         self._executor_active_owners: set[str] = set()
         self._executor_runtime_owners: set[str] = set()
         self._executor_started_extensions: set[str] = set()
         self._executor_registered_tool_owners: set[str] = set()
-        self._stopping = False
         self._strict_startup = False
         self._configured_enabled: list[str] = []
         self._missing_enabled: set[str] = set()
-        self.process_manager.set_unexpected_exit_handler(self._handle_managed_process_exit)
 
         self._discover_local_manifests()
         self._discover_installed_manifests()
@@ -387,448 +356,30 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
             logger.warning("已配置但未安装的 Plugin: %s", ", ".join(unknown))
         return [item for item in requested if item not in self._missing_enabled]
 
-    def _resolve_dependencies(self, requested: list[str]) -> list[str]:
-        order: list[str] = []
-        visiting: set[str] = set()
-        visited: set[str] = set()
 
-        def visit(extension_id: str) -> None:
-            if extension_id in visited:
-                return
-            if extension_id in visiting:
-                error = f"扩展依赖形成环: {extension_id}"
-                if self._strict_startup:
-                    raise ValueError(error)
-                self._set_state(extension_id, EXTENSION_DEGRADED, error)
-                return
-            manifest = self._manifests.get(extension_id)
-            if manifest is None:
-                if self._strict_startup:
-                    raise ValueError(f"缺少扩展依赖: {extension_id}")
-                self._manifests[extension_id] = ExtensionManifest(
-                    extension_id=extension_id,
-                    name=extension_id,
-                    version="0.0.0",
-                )
-                self._states[extension_id] = {
-                    "status": EXTENSION_MISSING,
-                    "error": "被已启用 Plugin 依赖，但尚未安装",
-                }
-                visited.add(extension_id)
-                return
-            if self._states[extension_id]["status"] == EXTENSION_DEGRADED:
-                visited.add(extension_id)
-                order.append(extension_id)
-                if self._strict_startup:
-                    raise ValueError(self._states[extension_id]["error"])
-                return
-            visiting.add(extension_id)
-            try:
-                self._load_entry_point(extension_id)
-                manifest = self._manifests[extension_id]
-                if manifest.api_version != EXTENSION_API_VERSION:
-                    raise ValueError(
-                        f"扩展 {extension_id} API 版本不兼容: "
-                        f"{manifest.api_version} != {EXTENSION_API_VERSION}"
-                    )
-            except Exception as exc:
-                visiting.remove(extension_id)
-                visited.add(extension_id)
-                order.append(extension_id)
-                self._set_state(
-                    extension_id,
-                    EXTENSION_DEGRADED,
-                    f"扩展加载失败: {exc}",
-                )
-                logger.warning(
-                    "扩展加载降级: %s: %s",
-                    extension_id,
-                    exc,
-                    exc_info=True,
-                )
-                if self._strict_startup:
-                    raise
-                return
 
-            for dependency in manifest.dependencies:
-                visit(dependency)
-            visiting.remove(extension_id)
-            visited.add(extension_id)
-            order.append(extension_id)
-            if self._states[extension_id]["status"] == EXTENSION_DISABLED:
-                self._set_state(extension_id, EXTENSION_DISCOVERED)
 
-        for extension_id in requested:
-            visit(extension_id)
-        return order
 
-    @staticmethod
-    def _load_backend(spec: str) -> Any:
-        module_name, separator, attribute = spec.partition(":")
-        if not separator or not module_name or not attribute:
-            raise ValueError(f"无效 backend entrypoint: {spec}")
-        loaded = getattr(importlib.import_module(module_name), attribute)
-        return loaded() if callable(loaded) else loaded
 
-    def _load_and_register(self) -> None:
-        for extension_id in self._load_order:
-            if self._states[extension_id]["status"] == EXTENSION_DEGRADED:
-                continue
-            dependency_error = self._dependency_error(
-                extension_id,
-                required_status=EXTENSION_LOADED,
-            )
-            if dependency_error:
-                self._set_state(
-                    extension_id,
-                    EXTENSION_BLOCKED,
-                    dependency_error,
-                )
-                continue
 
-            manifest = self._manifests[extension_id]
-            pending = ExtensionContributions()
-            try:
-                extension = self._extensions.get(extension_id)
-                if extension is None:
-                    if manifest.base_path is not None:
-                        plugin_path = str(manifest.base_path)
-                        if plugin_path not in sys.path:
-                            sys.path.append(plugin_path)
-                    extension = (
-                        self._load_backend(manifest.backend)
-                        if manifest.backend
-                        else _ResourceOnlyExtension(manifest)
-                    )
-                    self._extensions[extension_id] = extension
-                registrar = ExtensionRegistrar(manifest, pending)
-                self._register_manifest_resources(manifest, registrar)
-                extension.register(registrar)
-                revision = self.resource_revision(extension_id)
-                if (
-                    manifest.resource_prefix
-                    or extension_id in self._applied_plugin_records
-                ):
-                    prepared = prepare_plugin_resources(
-                        manifest,
-                        pending.resource_paths,
-                        runtime_root=self.plugin_runtime_resources_dir,
-                        resolver=self.resource_resolver,
-                        revision=revision,
-                        read_only=self._reuse_prepared_resources,
-                    )
-                    pending.resource_paths = prepared.paths
-                else:
-                    self.resource_resolver.register(
-                        build_plugin_resource_plan(
-                            manifest,
-                            pending.resource_paths,
-                        )
-                    )
-                    pending.resource_paths = {
-                        resource_type: [
-                            OwnedPath(path.owner, path.path, revision)
-                            for path in paths
-                        ]
-                        for resource_type, paths
-                        in pending.resource_paths.items()
-                    }
-                self._validate_pending_resources(pending)
-            except Exception as exc:
-                self.resource_resolver.unregister(extension_id)
-                shutil.rmtree(
-                    self.plugin_runtime_resources_dir / extension_id,
-                    ignore_errors=True,
-                )
-                self._extensions.pop(extension_id, None)
-                self._set_state(
-                    extension_id,
-                    EXTENSION_DEGRADED,
-                    f"扩展注册失败: {exc}",
-                )
-                logger.warning(
-                    "扩展注册降级: %s: %s",
-                    extension_id,
-                    exc,
-                    exc_info=True,
-                )
-                if self._strict_startup:
-                    raise
-                continue
 
-            self._merge_contributions(pending)
-            self._set_state(extension_id, EXTENSION_LOADED)
 
-    def _set_state(self, extension_id: str, status: str, error: str = "") -> None:
-        self._states[extension_id] = {"status": status, "error": error}
-        if getattr(self, "_runtime", None) is not None:
-            from src.workspace.host import sync_workspace_runtime
-            sync_workspace_runtime(self, self._runtime)
 
-    def _dependency_error(
-        self,
-        extension_id: str,
-        *,
-        required_status: str,
-    ) -> str:
-        manifest = self._manifests[extension_id]
-        for dependency in manifest.dependencies:
-            state = self._states.get(dependency, {})
-            if state.get("status") == required_status:
-                continue
-            dependency_status = state.get("status", "missing")
-            dependency_error = state.get("error", "")
-            details = f": {dependency_error}" if dependency_error else ""
-            return (
-                f"依赖扩展 {dependency} 未处于 {required_status} 状态 "
-                f"({dependency_status}){details}"
-            )
-        return ""
 
-    def _merge_contributions(self, pending: ExtensionContributions) -> None:
-        self.contributions.routers.extend(pending.routers)
-        self.contributions.middleware.extend(pending.middleware)
-        self.contributions.tool_contributors.extend(pending.tool_contributors)
-        self.contributions.prompt_context_providers.extend(
-            pending.prompt_context_providers
-        )
-        self.contributions.session_hooks.extend(pending.session_hooks)
-        self.contributions.health_checks.extend(pending.health_checks)
-        self.contributions.memory_scope_authorizers.extend(
-            pending.memory_scope_authorizers
-        )
-        self.contributions.memory_providers.extend(pending.memory_providers)
-        self.contributions.workspace_providers.extend(pending.workspace_providers)
-        self.contributions.workspace_scope_authorizers.extend(
-            pending.workspace_scope_authorizers
-        )
-        for resource_type, paths in pending.resource_paths.items():
-            self.contributions.resource_paths.setdefault(resource_type, []).extend(paths)
 
-    def _validate_pending_resources(
-        self,
-        pending: ExtensionContributions,
-    ) -> None:
-        from .resources import LayeredJsonConfig
 
-        unknown_resources = sorted(
-            set(pending.resource_paths) - _SUPPORTED_RESOURCE_TYPES
-        )
-        if unknown_resources:
-            raise ValueError(
-                "未知资源类型: " + ", ".join(unknown_resources)
-            )
 
-        for resource_type, schema in _JSON_RESOURCE_SCHEMAS.items():
-            pending_paths = pending.resource_paths.get(resource_type, [])
-            if not pending_paths:
-                continue
-            filename, dict_sections, list_sections = schema
-            existing_paths = self.contributions.resource_paths.get(resource_type, [])
-            store = LayeredJsonConfig(
-                self.config_dir / filename,
-                [*existing_paths, *pending_paths],
-                dict_sections=dict_sections,
-                list_sections=list_sections,
-            )
-            store.validate_sources()
 
-        self._validate_workflow_resources(pending)
-        validate_file_resources(self.data_dir, self.contributions, pending)
 
-    def _validate_workflow_resources(
-        self,
-        pending: ExtensionContributions,
-    ) -> None:
-        from src.workflow.definition import WorkflowDef
 
-        pending_roots = pending.resource_paths.get("workflows", [])
-        if not pending_roots:
-            return
 
-        claimed: dict[str, str] = {}
-        existing_roots = self.contributions.resource_paths.get("workflows", [])
-        for owned_root in [*existing_roots, *pending_roots]:
-            if not owned_root.path.is_dir():
-                raise ValueError(
-                    f"扩展 {owned_root.owner} Workflow 资源必须是目录: "
-                    f"{owned_root.path}"
-                )
-            for source_dir in sorted(owned_root.path.iterdir()):
-                definition = source_dir / "definition.json"
-                if not source_dir.is_dir() or not definition.exists():
-                    continue
-                existing_owner = claimed.get(source_dir.name)
-                if existing_owner is not None:
-                    raise ValueError(
-                        f"扩展 Workflow 冲突: {source_dir.name} "
-                        f"({existing_owner} vs {owned_root.owner})"
-                    )
-                document = json.loads(definition.read_text(encoding="utf-8"))
-                if not isinstance(document, dict):
-                    raise ValueError(f"Workflow definition 顶层必须是对象: {definition}")
-                workflow = WorkflowDef.from_dict(document)
-                if workflow.workflow_id != source_dir.name:
-                    raise ValueError(
-                        "Workflow definition ID 必须与目录名一致: "
-                        f"{workflow.workflow_id} != {source_dir.name}"
-                    )
-                validation_errors = workflow.auto_pair_gateways() + workflow.validate()
-                if validation_errors:
-                    raise ValueError(
-                        f"Workflow definition 校验失败: {definition}: "
-                        + "；".join(validation_errors)
-                    )
-                claimed[source_dir.name] = owned_root.owner
 
-                target_dir = self.workflows_dir / source_dir.name
-                marker = self._read_marker(target_dir / ".extension.json")
-                marker_owner = marker.get("owner")
-                if marker_owner and marker_owner != owned_root.owner:
-                    raise ValueError(
-                        f"扩展 Workflow 冲突: {source_dir.name} "
-                        f"({marker_owner} vs {owned_root.owner})"
-                    )
-                if (target_dir / "definition.json").exists() and not marker_owner:
-                    raise ValueError(
-                        f"扩展 Workflow 与用户/Core Workflow 冲突: "
-                        f"{source_dir.name}"
-                    )
 
-    @staticmethod
-    def _register_manifest_resources(
-        manifest: ExtensionManifest,
-        registrar: ExtensionRegistrar,
-    ) -> None:
-        for resource_type, configured_paths in manifest.resources.items():
-            paths = configured_paths if isinstance(configured_paths, list) else [configured_paths]
-            for configured_path in paths:
-                registrar.add_resource_path(resource_type, configured_path)
 
-    def resource_paths(self, resource_type: str) -> list[OwnedPath]:
-        return list(self.contributions.resource_paths.get(resource_type, []))
 
-    def resource_revision(self, extension_id: str) -> str:
-        """Return the immutable revision backing one Plugin's resources."""
-        record = self._applied_plugin_records.get(extension_id)
-        if record is not None:
-            revision = record.active_revision
-            return f"{revision.commit}:{revision.content_sha256}"
-        manifest = self._manifests.get(extension_id)
-        if manifest is None:
-            return ""
-        return f"local:{manifest.version}"
-
-    @property
-    def routers(self) -> list[tuple[str, Any]]:
-        return list(self.contributions.routers)
-
-    @property
-    def middleware(self) -> list[tuple[str, type, dict[str, Any]]]:
-        return list(self.contributions.middleware)
-
-    def is_enabled(self, extension_id: str) -> bool:
-        return extension_id in self._load_order
-
-    def is_running(self, extension_id: str) -> bool:
-        self._plugin_process_statuses(extension_id)
-        return self._states.get(extension_id, {}).get("status") == EXTENSION_RUNNING
-
-    def get_state(self, extension_id: str) -> dict[str, Any]:
-        state = self._states.get(extension_id)
-        if state is None:
-            return {"status": "missing", "error": "扩展不存在"}
-        return dict(state)
-
-    async def _register_owner_tools(
-        self,
-        owner: str,
-        runtime: CoreRuntime,
-    ) -> None:
-        if owner in self._registered_tool_owners:
-            return
-        owner_runtime = self._owner_runtime(owner, runtime)
-        for contributor_owner, contributor in self.contributions.tool_contributors:
-            if contributor_owner != owner:
-                continue
-            result = contributor(owner_runtime.tool_registry, owner_runtime)
-            if inspect.isawaitable(result):
-                await result
-        self._registered_tool_owners.add(owner)
-        logger.info("扩展工具已注册: %s", owner)
-
-    @staticmethod
-    def _unregister_owner_tools(owner: str, runtime: CoreRuntime) -> None:
-        unregister = getattr(runtime.tool_registry, "unregister_owner", None)
-        if unregister is None:
-            logger.warning("ToolRegistry 不支持按 owner 回滚: %s", owner)
-            return
-        unregister(owner)
-
-    async def _deactivate_owner(self, owner: str, runtime: CoreRuntime) -> str:
-        self._unregister_owner_tools(owner, runtime)
-        self._registered_tool_owners.discard(owner)
-        self.process_manager.begin_stop(owner)
-
-        cleanup_errors: list[str] = []
-        if owner in self._started_extensions:
-            self._started_extensions.discard(owner)
-            try:
-                await self._extensions[owner].stop()
-            except Exception as exc:
-                logger.warning("扩展失败清理异常: %s: %s", owner, exc, exc_info=True)
-                cleanup_errors.append(f"Extension 清理失败: {exc}")
-        try:
-            await self.process_manager.stop(owner)
-        except Exception as exc:
-            logger.warning("Plugin 进程清理异常: %s: %s", owner, exc, exc_info=True)
-            cleanup_errors.append(f"进程清理失败: {exc}")
-        return "".join(f"；{message}" for message in cleanup_errors)
-
-    async def _degrade_runtime_extension(
-        self,
-        owner: str,
-        exc: Exception,
-        runtime: CoreRuntime,
-    ) -> None:
-        cleanup_error = await self._deactivate_owner(owner, runtime)
-        self._set_state(owner, EXTENSION_DEGRADED, f"{exc}{cleanup_error}")
-        reload_runtime_resource_managers(runtime)
-        logger.warning("扩展降级: %s: %s", owner, exc, exc_info=True)
-
-    async def _handle_managed_process_exit(
-        self,
-        owner: str,
-        process_status: dict[str, Any],
-    ) -> None:
-        await handle_managed_process_exit(
-            self, owner, process_status, EXTENSION_RUNNING,
-            EXTENSION_STARTING, EXTENSION_BLOCKED,
-        )
-
-    async def _run_health_checks(self, owner: str, runtime: CoreRuntime) -> None:
-        owner_runtime = self._owner_runtime(owner, runtime)
-        for check_owner, check in self.contributions.health_checks:
-            if check_owner != owner:
-                continue
-            result = check(owner_runtime)
-            if inspect.isawaitable(result):
-                result = await result
-            if result is None or result is True:
-                continue
-            if isinstance(result, HealthCheckResult):
-                if result.healthy:
-                    continue
-                message = result.message or "健康检查未通过"
-            elif result is False:
-                message = "健康检查未通过"
-            else:
-                raise TypeError(f"扩展 {owner} 返回了无效健康检查结果: {result!r}")
-            raise RuntimeError(message)
 
     async def start(self, runtime: CoreRuntime) -> None:
         self._runtime = runtime
-        self._stopping = False
         for extension_id in self._load_order:
             if self._states[extension_id]["status"] != EXTENSION_LOADED:
                 continue
@@ -846,8 +397,6 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
 
             extension = self._extensions[extension_id]
             self._set_state(extension_id, EXTENSION_STARTING)
-            starting = asyncio.Event()
-            self._starting_extensions[extension_id] = starting
             try:
                 manifest = self._manifests[extension_id]
                 lifecycle = (
@@ -878,34 +427,30 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
                 ensure_runtime_start_allowed(
                     self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
                 )
-                await start_manifest_processes(
-                    self.process_manager,
-                    manifest,
-                    owner=extension_id,
-                    base_dir=self.base_dir,
-                    config_file=self.applied_plugin_config_store.path_for(extension_id),
-                    data_dir=self.plugin_data_dir / extension_id,
+                agent_manager = runtime.services.get("agent_config_manager")
+                startup_lookup = getattr(agent_manager, "startup_lookup", None)
+                agent_scope = (
+                    startup_lookup(extension_id)
+                    if startup_lookup and any(
+                        layer.owner == extension_id for layer in self.resource_paths("agents")
+                    )
+                    else nullcontext()
                 )
-                ensure_runtime_start_allowed(
-                    self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
-                )
-                self._started_extensions.add(extension_id)
-                await extension.start(self._owner_runtime(extension_id, runtime))
-                ensure_runtime_start_allowed(
-                    self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
-                )
-                await self._run_health_checks(extension_id, runtime)
-                ensure_runtime_start_allowed(
-                    self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
-                )
-                await self._register_owner_tools(extension_id, runtime)
-                ensure_runtime_start_allowed(
-                    self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
-                )
+                with agent_scope:
+                    self._started_extensions.add(extension_id)
+                    await extension.start(self._owner_runtime(extension_id, runtime))
+                    ensure_runtime_start_allowed(
+                        self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
+                    )
+                    await self._run_health_checks(extension_id, runtime)
+                    ensure_runtime_start_allowed(
+                        self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
+                    )
+                    await self._register_owner_tools(extension_id, runtime)
+                    ensure_runtime_start_allowed(
+                        self, extension_id, EXTENSION_RUNNING, EXTENSION_BLOCKED
+                    )
                 self._set_state(extension_id, EXTENSION_RUNNING)
-                from src.memory.host import sync_memory_runtime
-
-                sync_memory_runtime(self, runtime)
             except RuntimeStartBlocked:
                 await cleanup_blocked_start(
                     self, extension_id, runtime, EXTENSION_BLOCKED
@@ -914,9 +459,6 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
                 await self._degrade_runtime_extension(extension_id, exc, runtime)
                 if self._strict_startup:
                     raise
-            finally:
-                starting.set()
-                self._starting_extensions.pop(extension_id, None)
 
     def plugin_environment(self, owner: str) -> dict[str, str]:
         manifest = self._manifests[owner]
@@ -962,18 +504,12 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
         return replace(
             runtime,
             tool_registry=ExtensionToolRegistry(runtime.tool_registry, owner),
-            session_runtime=(
-                runtime.session_runtime.for_owner(owner)
-                if runtime.session_runtime is not None
-                else None
-            ),
             services=services,
             resource_owner=owner, resource_dependencies=manifest.dependencies,
             resource_resolver=self.resource_resolver,
         )
 
     async def stop(self) -> None:
-        self._stopping = True
         runtime = self._runtime
         for extension_id in reversed(self._load_order):
             if runtime is not None:
@@ -989,19 +525,9 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
             self._started_extensions.discard(extension_id)
             extension = self._extensions[extension_id]
             try:
-                self.process_manager.begin_stop(extension_id)
                 await extension.stop()
-                await self.process_manager.stop(extension_id)
                 self._set_state(extension_id, EXTENSION_LOADED)
             except Exception as exc:
-                try:
-                    await self.process_manager.stop(extension_id)
-                except Exception:
-                    logger.warning(
-                        "Plugin 进程关闭失败: %s",
-                        extension_id,
-                        exc_info=True,
-                    )
                 self._set_state(extension_id, EXTENSION_DEGRADED, f"扩展关闭失败: {exc}")
                 logger.warning("扩展关闭失败: %s: %s", extension_id, exc, exc_info=True)
         self._runtime = None
@@ -1040,7 +566,6 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
     def get_statuses(self) -> list[dict[str, Any]]:
         result = []
         for extension_id, manifest in sorted(self._manifests.items()):
-            processes = self._plugin_process_statuses(extension_id)
             state = self._states[extension_id]
             result.append({
                 "id": extension_id,
@@ -1062,12 +587,8 @@ class ExtensionManager(ExtensionExecutorPlaneMixin):
                     if getattr(manifest, "header_status", None) is not None
                     else None
                 ),
-                "processes": processes,
             })
         return result
-
-    def _plugin_process_statuses(self, extension_id: str) -> list[dict[str, Any]]:
-        return self.process_manager.statuses(extension_id)
 
     def provision_workflows(self, target_root: Path) -> list[str]:
         """Synchronize extension workflows and report preserved orphan files."""

@@ -18,16 +18,33 @@
       ]
     },
     {
+      "id": "terminal",
+      "name": "会话终端",
+      "description": "在共享终端运行命令和交互",
+      "tool_ids": [
+        "terminal_list",
+        "terminal_run",
+        "terminal_write",
+        "terminal_read",
+        "terminal_stop"
+      ]
+    },
+    {
       "id": "session_main",
       "name": "会话管理",
       "description": "会话创建、监控和通信",
       "tool_ids": [
         "create_sub_session",
+        "start_session",
+        "stop_session",
         "check_sub_progress",
         "check_main_progress",
         "get_session_messages",
         "send_message",
-        "delete_session"
+        "delete_session",
+        "update_plan",
+        "wrap_up",
+        "dismiss_proposal"
       ]
     },
     {

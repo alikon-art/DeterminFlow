@@ -11,7 +11,6 @@ from typing import Any
 from .sections import PromptSection, dump_sections
 from .system_variables import is_system_variable
 from .placeholders import should_skip_section, render_prompt_template
-from src.core.utils import estimate_tokens
 
 # 占位符正则：匹配 {{key}} 格式
 _PLACEHOLDER_RE = re.compile(r"\{\{([\w-]+)\}\}")
@@ -31,9 +30,10 @@ def build_sub_agent_sections(
     is_workflow_node: bool = False,
     upstream_summary: str = "",
     template_vars: dict[str, str] | None = None,
+    exclude_sections: set[str] | frozenset[str] | None = None,
 ) -> list[PromptSection]:
     """从 JSON 配置构建 Sub Agent sections，替换动态占位符。
-
+    
     Args:
         config_sections: 配置中的 sections 列表
         custom_append: 自定义追加内容
@@ -45,6 +45,8 @@ def build_sub_agent_sections(
         upstream_summary: 上游节点摘要
         template_vars: 自定义变量块的值 {key: value}
     """
+    from src.prompts.global_instructions import read_global_instructions_text
+
     extra_tools_text = "\n".join(f"- **{name}**" for name in extra_tool_names) if extra_tool_names else ""
     dynamic_values = {
         "extra_tools": extra_tools_text,
@@ -53,8 +55,9 @@ def build_sub_agent_sections(
         "skills_section": skills_section.strip() if skills_section else "",
         "rules_section": rules_section.strip() if rules_section else "",
         "upstream_summary": upstream_summary.strip() if upstream_summary else "",
+        "determinflow_md": read_global_instructions_text(),
     }
-
+    
     # 合并自定义变量块值
     template_vars = template_vars or {}
 
@@ -62,6 +65,8 @@ def build_sub_agent_sections(
     enabled_sections = [s for s in config_sections if s.get("enabled", True)]
     for sec in sorted(enabled_sections, key=lambda s: s.get("order", 0)):
         name = sec.get("name", "")
+        if exclude_sections and name in exclude_sections:
+            continue
         content = sec.get("content", "")
         # workflow_only 过滤：非工作流环境跳过 workflow_only=true 的 section
         if sec.get("workflow_only", False) and not is_workflow_node:
@@ -72,14 +77,14 @@ def build_sub_agent_sections(
         # 条件跳过：占位符内容为空时跳过对应 section
         if should_skip_section(name, dynamic_values):
             continue
-
+        
         # 模板变量替换（系统变量）— 复用 placeholders.render_prompt_template
         content = render_prompt_template(content, dynamic_values)
-
+        
         # 自定义变量块替换（非系统变量的 {{key}}）
         if template_vars:
             content = _replace_template_vars(content, template_vars)
-
+        
         result.append(PromptSection(
             name=name,
             content=content,
@@ -91,19 +96,19 @@ def build_sub_agent_sections(
 
 def _replace_template_vars(content: str, template_vars: dict[str, str]) -> str:
     """替换内容中的自定义变量块占位符。
-
+    
     只替换非系统变量的 {{key}} 占位符。
-
+    
     Args:
         content: 包含占位符的文本
         template_vars: 自定义变量块的值 {key: value}
-
+    
     Returns:
         替换后的文本
     """
     if not template_vars:
         return content
-
+    
     def replacer(match: re.Match) -> str:
         key = match.group(1)
         # 系统变量跳过，留给系统处理
@@ -114,7 +119,7 @@ def _replace_template_vars(content: str, template_vars: dict[str, str]) -> str:
             return template_vars[key]
         # 未声明的变量：保留原样
         return match.group(0)
-
+    
     return _PLACEHOLDER_RE.sub(replacer, content)
 
 

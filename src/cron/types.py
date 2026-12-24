@@ -30,7 +30,7 @@ class CronJob:
     prompt: str          # 发送给 agent 的任务描述
     schedule: CronSchedule
     enabled: bool = True
-    agent_type: str = "researcher"     # 使用哪种 agent 类型
+    agent_type: str = "subagent"     # 使用哪种 agent 类型
     model_override: str | None = None
     silent_on_empty: bool = True       # 启用 [SILENT] 机制
     max_turns: int = 50
@@ -39,9 +39,10 @@ class CronJob:
     last_status: str | None = None     # "success" | "error" | "silent"
     repeat: int | None = None          # None=无限, N=执行N次后自动删除
     completed: int = 0
+    last_result_receipt: dict | None = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "id": self.id,
             "name": self.name,
             "prompt": self.prompt,
@@ -62,6 +63,9 @@ class CronJob:
             "repeat": self.repeat,
             "completed": self.completed,
         }
+        if self.last_result_receipt is not None:
+            result["last_result_receipt"] = dict(self.last_result_receipt)
+        return result
 
     @classmethod
     def from_dict(cls, data: dict) -> "CronJob":
@@ -87,4 +91,5 @@ class CronJob:
             last_status=data.get("last_status"),
             repeat=data.get("repeat"),
             completed=data.get("completed", 0),
+            last_result_receipt=data.get("last_result_receipt"),
         )

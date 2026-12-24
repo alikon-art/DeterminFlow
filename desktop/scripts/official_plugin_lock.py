@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import subprocess
 import tempfile
-from collections.abc import Iterable
+import tomllib
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -17,16 +21,58 @@ from src.extension_host.source_config import (
     load_plugin_sources,
 )
 
+LOGGER = logging.getLogger("desktop.official_plugin_lock")
 LOCK_SCHEMA_VERSION = 1
 LOCK_RELATIVE_PATH = Path("desktop/official-plugins.lock.json")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
-def _desktop_version(repo_root: Path) -> str:
-    path = repo_root / "desktop" / "src-tauri" / "tauri.conf.json"
+def _local_git(repository: Path, *arguments: str) -> str:
     try:
-        version = json.loads(path.read_text(encoding="utf-8"))["version"]
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+        return subprocess.run(
+            ["git", "-C", str(repository), *arguments],
+            check=True, capture_output=True, text=True, timeout=60,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"本机 Plugin 仓库不可用: {repository}") from error
+
+
+@contextmanager
+def fetch_from_local_repository(source_url: str, repository: Path | None) -> Iterator[None]:
+    """Let Git read ``source_url`` from a local repository while the block runs.
+
+    Only the transport changes. The official URL stays the recorded source and the commit is
+    still checked against the lock, so the result equals one fetched from the official repository.
+    """
+    if repository is None:
+        yield
+        return
+    path = repository.expanduser().resolve()
+    _local_git(path, "rev-parse", "--git-dir")
+    index = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    override = {
+        "GIT_CONFIG_COUNT": str(index + 1),
+        f"GIT_CONFIG_KEY_{index}": f"url.{path.as_uri()}.insteadOf",
+        f"GIT_CONFIG_VALUE_{index}": source_url,
+    }
+    previous = {name: os.environ.get(name) for name in override}
+    os.environ.update(override)
+    LOGGER.warning("官方 Plugin 取自本机仓库 %s，不是 %s", path, source_url)
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _desktop_version(repo_root: Path) -> str:
+    path = repo_root / "pyproject.toml"
+    try:
+        version = tomllib.loads(path.read_text(encoding="utf-8"))["project"]["version"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
         raise RuntimeError("桌面版本配置无效") from error
     if not isinstance(version, str) or not version.strip():
         raise RuntimeError("桌面版本配置无效")
@@ -143,15 +189,22 @@ def load_official_plugin_lock(repo_root: Path) -> dict[str, Any]:
 def resolve_latest_official_plugin_lock(
     repo_root: Path,
     source_file: Path,
+    *,
+    repository: Path | None = None,
 ) -> dict[str, Any]:
+    """Lock the tip of the official branch, or the checked-out commit of a local repository."""
     # The release lock follows the canonical Git branch. A valid but stale
     # distribution manifest or mirror must not pin a previous Plugin snapshot.
     sources = tuple(
         replace(source, registry=None, mirrors=())
         for source in _official_sources(source_file)
     )
-    catalog = _catalog_or_raise(sources)
     source = sources[0]
+    if repository is not None:
+        head = _local_git(repository.expanduser().resolve(), "rev-parse", "HEAD")
+        sources = (replace(source, ref=head),)
+    with fetch_from_local_repository(source.url, repository):
+        catalog = _catalog_or_raise(sources)
     source_results = catalog.get("sources", [])
     if len(source_results) != 1:
         raise RuntimeError("官方 Plugin Catalog 来源数量与配置不一致")

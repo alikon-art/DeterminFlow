@@ -8,20 +8,21 @@ absolute server-side path that can be inserted into the LLM message.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 
-import aiofiles
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Depends
+from src.agent.session_access import access_session
+from src.core.execution.contracts import UploadWriteError
+from src.core.execution.resolver import execution_environment_for_session
+from src.web.checkpoint_branch_routes import guard_generic_session_entry
+from src.web.principals import web_principal
 
 import src.config as config
 
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api", tags=["attachments"])
-
-_ATTACHMENTS_DIR = "attachments"
+router = APIRouter(prefix="/api", tags=["attachments"], dependencies=[Depends(guard_generic_session_entry)])
 
 
 def _safe_attachment_name(filename: str) -> str:
@@ -45,27 +46,12 @@ def _safe_attachment_name(filename: str) -> str:
     return f"{stem}{suffix}"
 
 
-def _reserve_attachment_path(directory: Path, filename: str) -> Path:
-    """Atomically reserve a non-overwriting path for a new attachment."""
-    source = Path(filename)
-    stem = source.stem or "file"
-    suffix = source.suffix
-
-    for index in range(1000):
-        candidate_name = filename if index == 0 else f"{stem} ({index}){suffix}"
-        candidate = directory / candidate_name
-        try:
-            descriptor = os.open(
-                candidate,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
-        except FileExistsError:
-            continue
-        os.close(descriptor)
-        return candidate
-
-    raise RuntimeError("同名附件过多")
+def _declared_upload_size(request: Request) -> int | None:
+    """Return Content-Length when it is a non-empty digit string, else None."""
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit():
+        return int(content_length)
+    return None
 
 
 @router.post("/workspace/{session_id}/attachments")
@@ -76,7 +62,7 @@ async def upload_workspace_attachment(
 ):
     """Store one raw request body in the selected session workspace."""
     session_manager = request.app.state.session_manager
-    session = session_manager.get_session(session_id)
+    session = access_session(session_manager, session_id, principal=web_principal(request), check_entry=False)
     if not session:
         raise HTTPException(status_code=404, detail=f"未找到会话 {session_id}")
     if not session.workspace_path:
@@ -87,48 +73,31 @@ async def upload_workspace_attachment(
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
-    workspace = Path(session.workspace_path).resolve()
-    if not workspace.is_dir():
-        raise HTTPException(status_code=400, detail=f"会话 {session_id} 的 workspace 不可用")
-
-    attachments_dir = workspace / _ATTACHMENTS_DIR
-    attachments_dir.mkdir(parents=True, exist_ok=True)
-    attachments_dir = attachments_dir.resolve()
-    if not attachments_dir.is_relative_to(workspace):
-        raise HTTPException(status_code=403, detail="附件目录超出会话 workspace")
-
-    max_size = config.CODING_WORKSPACE_MAX_SIZE
-    content_length = request.headers.get("content-length")
-    if content_length and content_length.isdigit() and int(content_length) > max_size:
-        raise HTTPException(status_code=413, detail="文件超过 workspace 单文件大小限制")
-
+    environment = execution_environment_for_session(session)
     try:
-        destination = _reserve_attachment_path(attachments_dir, safe_name)
-    except RuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-    total_size = 0
-    try:
-        async with aiofiles.open(destination, "wb") as output:
-            async for chunk in request.stream():
-                total_size += len(chunk)
-                if total_size > max_size:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="文件超过 workspace 单文件大小限制",
-                    )
-                await output.write(chunk)
-    except HTTPException:
-        destination.unlink(missing_ok=True)
-        raise
-    except Exception as error:
-        destination.unlink(missing_ok=True)
+        result = await environment.save_upload(
+            str(session.workspace_path),
+            safe_name,
+            request.stream(),
+            max_bytes=config.CODING_WORKSPACE_MAX_SIZE,
+            declared_size=_declared_upload_size(request),
+        )
+    except UploadWriteError as error:
         logger.exception("保存会话附件失败")
         raise HTTPException(status_code=500, detail="保存附件失败，请重试") from error
 
+    if result.status == "workspace_unavailable":
+        raise HTTPException(status_code=400, detail=f"会话 {session_id} 的 workspace 不可用")
+    if result.status == "outside_workspace":
+        raise HTTPException(status_code=403, detail="附件目录超出会话 workspace")
+    if result.status == "too_large":
+        raise HTTPException(status_code=413, detail="文件超过 workspace 单文件大小限制")
+    if result.status == "name_exhausted":
+        raise HTTPException(status_code=409, detail="同名附件过多")
+
     return {
-        "name": destination.name,
-        "relative_path": destination.relative_to(workspace).as_posix(),
-        "absolute_path": str(destination.resolve()),
-        "size": total_size,
+        "name": result.name,
+        "relative_path": result.relative_path,
+        "absolute_path": result.absolute_path,
+        "size": result.size,
     }

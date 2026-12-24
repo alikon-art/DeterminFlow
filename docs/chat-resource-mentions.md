@@ -27,8 +27,7 @@ Prompt 目录与编排页共用模板列表，当前内置模板为 `compressor`
 不单列模板内部的 section。新增或删除自定义模板会同步反映在目录和搜索结果中。
 
 当前会话没有对应读取工具时，资源仍可搜索，但不可插入。目录检查不会给会话增加工具或启动模型。
-会话历史读取保留主会话边界，Sub Agent 不能借引用读取其他会话；返回值不包含隐藏系统消息或
-`model_context`。长消息按字符继续读取，返回的 `next_offset`、`next_content_offset` 指向下一页。
+会话历史读取保留主会话边界，Sub Agent 不能借引用读取其他会话；返回值不包含隐藏系统消息。长消息按字符继续读取，返回的 `next_offset`、`next_content_offset` 指向下一页。
 
 ## 交互
 
@@ -72,12 +71,6 @@ Workflow 目录省略任务历史扫描。
 
 ## 验证
 
-后端相关回归：
-
 ```sh
-.venv/bin/python -m pytest tests/test_resource_mentions.py tests/test_workspace_attachments.py tests/test_chat_stream_protocol.py tests/test_extension_contracts.py tests/test_tool_resolution.py tests/test_workspace_tools.py -q
+.venv/bin/python -m pytest tests/test_resource_mentions.py tests/test_workspace_attachments.py tests/test_chat_stream_connection.py tests/test_chat_stream_events.py tests/test_chat_stream_retry.py tests/test_chat_stream_tools.py tests/test_extension_contracts.py tests/test_tool_resolution.py -q
 ```
-
-前端运行 `npm test`（含对话与设计约束测试）、`npm run build` 和 `npm run lint`。
-输入框 DOM 交互测试使用仅用于开发的 Happy DOM，覆盖实际键盘事件和异步请求交错，不启动浏览器。
-自动化测试与构建不代替浏览器或用户操作验收。

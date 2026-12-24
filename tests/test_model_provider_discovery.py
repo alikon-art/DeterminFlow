@@ -4,8 +4,10 @@ import asyncio
 
 import pytest
 from fastapi import HTTPException
+from httpx import AsyncClient, MockTransport, Response
 from pydantic import ValidationError
 
+from src.core import model_manager
 from src.web import api_routes
 
 
@@ -100,6 +102,51 @@ def test_model_discovery_uses_anthropic_headers(monkeypatch):
         "anthropic-version": "2023-06-01",
         "x-api-key": "test-key",
     }
+
+
+def test_model_discovery_sends_saved_keys_only_to_the_configured_endpoint(tmp_path, monkeypatch):
+    manager = model_manager.ModelManager(str(tmp_path / "models.json"))
+    manager.add_provider("saved", {
+        "base_url": "https://saved.example.test/v1", "api_key": "saved-synthetic-key",
+        "provider_type": "deepseek", "models": [],
+    })
+    manager.add_provider("uses-default", {
+        "api_key": "saved-synthetic-key", "provider_type": "deepseek", "models": [],
+    })
+    monkeypatch.setattr(model_manager, "get_model_manager", lambda: manager)
+    sent = []
+
+    def respond(request):
+        sent.append((str(request.url), request.headers["Authorization"]))
+        return Response(200, json={"data": [{"id": "test-model"}]})
+
+    def client(**options):
+        return AsyncClient(transport=MockTransport(respond), **options)
+
+    monkeypatch.setattr(api_routes.httpx, "AsyncClient", client)
+    discover = api_routes.discover_provider_models
+    request = api_routes.DiscoverProviderModelsRequest
+    expected = {"models": ["test-model"]}
+    assert asyncio.run(discover(request(
+        provider_id="saved", base_url="https://saved.example.test/v1/", api_key="***",
+    ))) == expected
+
+    for override in (
+        request(provider_id="saved", base_url="https://changed.example.test/v1", api_key="***"),
+        request(provider_id="saved", base_url="https://saved.example.test/other"),
+        request(provider_id="uses-default", provider_type="anthropic"),
+    ):
+        with pytest.raises(HTTPException) as rejected:
+            asyncio.run(discover(override))
+        assert rejected.value.status_code == 400
+
+    assert asyncio.run(discover(request(
+        provider_id="saved", base_url="https://changed.example.test/v1", api_key="submitted-synthetic-key",
+    ))) == expected
+    assert sent == [
+        ("https://saved.example.test/v1/models", "Bearer saved-synthetic-key"),
+        ("https://changed.example.test/v1/models", "Bearer submitted-synthetic-key"),
+    ]
 
 
 def test_model_discovery_rejects_unknown_provider_type():

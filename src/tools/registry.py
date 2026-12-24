@@ -3,7 +3,7 @@
 
 职责：
 1. 统一注册入口：所有来源的工具（MCP / 自定义 Python 函数等）通过 register() 登记
-2. 可配置分组：从 config/tool_groups_config.json 加载分组定义，工具按名称匹配到组
+2. 可配置分组：从实例配置目录的 tool_groups_config.json 加载分组定义，工具按名称匹配到组
 3. API 数据源：提供 get_tools() / get_groups() 供 /api/tools 端点查询
 4. 工厂管理：存储每个工具的工厂闭包，通过 instantiate() / instantiate_all() 按需创建实例
 """
@@ -206,18 +206,6 @@ class ToolRegistry:
         self._groups.append(registered)
         for tool_name in registered.get("tool_ids", []):
             self._tool_group_map[tool_name] = group_id
-
-    def unregister_tools(self, names, *, owner: str) -> None:
-        """Remove selected runtime definitions only when their owner still matches.
-
-        Preserve configured group membership so a later registration can reuse it.
-        """
-        for name in names:
-            if self._tool_owners.get(name) != owner:
-                continue
-            self._tools.pop(name, None)
-            self._factories.pop(name, None)
-            self._tool_owners.pop(name, None)
 
     def unregister_owner(self, owner: str) -> None:
         """回滚指定扩展注册的工具和工具分组。"""
@@ -539,10 +527,30 @@ def register_all_tool_factories(registry: ToolRegistry, *,
             ),
         )
 
+    from src.config import terminal_enabled
+    from src.tools.terminal_tools import TERMINAL_TOOL_NAMES, create_terminal_tool
+
+    enable_terminals = terminal_enabled()
+    if enable_terminals:
+        if not any(group["id"] == "terminal" for group in registry.get_groups()):
+            ungrouped = sorted(name for name in TERMINAL_TOOL_NAMES if registry.get_tool_group_id(name) == "__ungrouped__")
+            registry.register_group({
+                "id": "terminal", "name": "会话终端", "description": "在共享终端运行命令和交互",
+                "tool_ids": ungrouped,
+            })
+        for name in sorted(TERMINAL_TOOL_NAMES):
+            registry.register_from_structured_tool(
+                create_terminal_tool(name, session_manager, approval_manager),
+                factory=lambda _name=name, **deps: create_terminal_tool(
+                    _name, deps.get("session_manager", session_manager),
+                    deps.get("approval_manager", approval_manager),
+                ),
+            )
+
     # ── 2. 外部 MCP 工具（排除 coding 工具名）──
     for tool_def in mcp_client.get_tools():
         name = tool_def["name"]
-        if name in _CODING_TOOL_NAMES:
+        if name in _CODING_TOOL_NAMES or (enable_terminals and name in TERMINAL_TOOL_NAMES):
             continue
         desc = tool_def.get("description", "")
         input_schema = tool_def.get("input_schema", {})

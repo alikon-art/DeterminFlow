@@ -14,6 +14,7 @@ JSON_REPAIR_POLICIES = {
     "safe_repair_then_retry",
     "retry_only",
 }
+_QUOTED_STRING_CLOSERS = {'"': '"', "“": "”", "”": "”", "＂": "＂"}
 
 
 @dataclass
@@ -113,15 +114,20 @@ def safe_repair_json_text(text: str) -> tuple[str, list[str]]:
         candidate = unfenced
         repairs.append("strip_markdown_fence")
 
-    normalized = _normalize_quotes(candidate)
-    if normalized != candidate:
-        candidate = normalized
-        repairs.append("normalize_quotes")
+    if _try_loads(candidate):
+        return candidate, repairs
 
     extracted = _extract_json_body(candidate)
     if extracted != candidate:
         candidate = extracted
         repairs.append("extract_json_body")
+        if _try_loads(candidate):
+            return candidate, repairs
+
+    normalized = _normalize_quotes(candidate)
+    if normalized != candidate:
+        candidate = normalized
+        repairs.append("normalize_quotes")
 
     no_trailing_commas = _remove_trailing_commas(candidate)
     if no_trailing_commas != candidate:
@@ -173,13 +179,22 @@ def _strip_markdown_fence(text: str) -> str:
 
 
 def _normalize_quotes(text: str) -> str:
-    return (
-        text.replace("“", '"')
-        .replace("”", '"')
-        .replace("＂", '"')
-        .replace("‘", "'")
-        .replace("’", "'")
-    )
+    parts: list[str] = []
+    offset = 0
+    while offset < len(text):
+        char = text[offset]
+        closing_quote = _QUOTED_STRING_CLOSERS.get(char)
+        if closing_quote is None:
+            parts.append(char)
+            offset += 1
+            continue
+        end = _find_quote_end(text, offset, closing_quote)
+        if end is None:
+            parts.append(text[offset:])
+            break
+        parts.extend(('"', text[offset + 1:end - 1], '"'))
+        offset = end
+    return "".join(parts)
 
 
 def _extract_json_body(text: str) -> str:
@@ -197,21 +212,17 @@ def _extract_json_body(text: str) -> str:
 
 def _find_matching_bracket(text: str, start: int, opening: str, closing: str) -> int:
     stack: list[str] = []
-    in_string = False
-    escape = False
-    for idx in range(start, len(text)):
+    idx = start
+    while idx < len(text):
         ch = text[idx]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
+        closing_quote = _QUOTED_STRING_CLOSERS.get(ch)
+        if closing_quote:
+            end = _find_quote_end(text, idx, closing_quote)
+            if end is None:
+                return -1
+            idx = end
             continue
-        if ch == '"':
-            in_string = True
-        elif ch in "{[":
+        if ch in "{[":
             stack.append("}" if ch == "{" else "]")
         elif ch in "}]":
             if not stack or ch != stack[-1]:
@@ -219,16 +230,41 @@ def _find_matching_bracket(text: str, start: int, opening: str, closing: str) ->
             stack.pop()
             if not stack and ch == closing:
                 return idx
+        idx += 1
     return -1
 
 
 def _remove_trailing_commas(text: str) -> str:
-    previous = None
-    current = text
-    while previous != current:
-        previous = current
-        current = re.sub(r",\s*([}\]])", r"\1", current)
-    return current
+    parts: list[str] = []
+    offset = 0
+    while offset < len(text):
+        char = text[offset]
+        end = offset + 1
+        if char == '"':
+            end = _find_quote_end(text, offset, '"') or len(text)
+        elif char == ",":
+            while end < len(text) and (text[end] == "," or text[end].isspace()):
+                end += 1
+            if end < len(text) and text[end] in "}]":
+                offset = end
+                continue
+        parts.append(text[offset:end])
+        offset = end
+    return "".join(parts)
+
+
+def _find_quote_end(text: str, start: int, closing_quote: str) -> int | None:
+    """Return the position after the next unescaped closing quote."""
+    escaped = False
+    for index in range(start + 1, len(text)):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == closing_quote:
+            return index + 1
+    return None
 
 
 def _remove_obvious_orphan_lines(text: str) -> str:

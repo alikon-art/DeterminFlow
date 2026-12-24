@@ -36,28 +36,6 @@ def _create_config_aware_extension() -> _ConfigAwareExtension:
     return _ConfigAwareExtension()
 
 
-class _ProcessStoppingExtension:
-    def __init__(self) -> None:
-        self.stop_file: Path | None = None
-
-    def register(self, registrar) -> None:
-        return None
-
-    async def start(self, runtime: CoreRuntime) -> None:
-        self.stop_file = runtime.get_service("plugin_data_dir") / "stop"
-        _RUNTIME_EVENTS.append("process-stop:start")
-
-    async def stop(self) -> None:
-        assert self.stop_file is not None
-        self.stop_file.touch()
-        await asyncio.sleep(0.1)
-        _RUNTIME_EVENTS.append("process-stop:stop")
-
-
-def _create_process_stopping_extension() -> _ProcessStoppingExtension:
-    return _ProcessStoppingExtension()
-
-
 class _ToolRegistry:
     def __init__(self) -> None:
         self.unregistered: list[str] = []
@@ -117,13 +95,6 @@ backend = "{__name__}:_create_config_aware_extension"
 
 [settings]
 schema = "settings.schema.json"
-
-[[processes]]
-id = "worker"
-command = ["${{PYTHON}}", "-c", "import time; time.sleep(30)"]
-working_directory = "."
-start_timeout_seconds = 2
-stop_timeout_seconds = 2
 """,
         encoding="utf-8",
     )
@@ -152,7 +123,7 @@ def _write_enabled(base_dir: Path, enabled: list[str], *, strict: bool = False) 
     return config_file
 
 
-def test_external_plugin_is_loaded_from_locked_checkout_with_process_and_config(
+def test_external_plugin_is_loaded_from_locked_checkout_with_config(
     tmp_path: Path,
 ):
     _RUNTIME_EVENTS.clear()
@@ -182,7 +153,6 @@ def test_external_plugin_is_loaded_from_locked_checkout_with_process_and_config(
     assert before["status"] == "loaded"
     assert before["enabled"] is True
     assert before["version"] == "1.0.0"
-    assert before["processes"] == []
     assert store.get("demo-plugin").pending_action is None
     applied_config = manager.applied_plugin_config_store.path_for("demo-plugin")
     desired_config = manager.plugin_config_store.path_for("demo-plugin")
@@ -202,7 +172,6 @@ def test_external_plugin_is_loaded_from_locked_checkout_with_process_and_config(
         await manager.start(_runtime())
         running = manager.get_statuses()[0]
         assert running["status"] == "running"
-        assert running["processes"][0]["status"] == "running"
         assert _RUNTIME_EVENTS[0:2] == ["start", {"message": "from config"}]
         assert _RUNTIME_EVENTS[2] == applied_config
         assert _RUNTIME_EVENTS[3] == store.root / "data" / "demo-plugin"
@@ -213,7 +182,6 @@ def test_external_plugin_is_loaded_from_locked_checkout_with_process_and_config(
 
     assert _RUNTIME_EVENTS[-1] == "stop"
     assert applied_config.exists() is False
-    assert manager.process_manager.statuses("demo-plugin")[0]["status"] == "stopped"
 
 
 def test_in_process_plugin_receives_file_secret_only_in_memory(
@@ -274,53 +242,6 @@ def test_in_process_plugin_receives_file_secret_only_in_memory(
     asyncio.run(run_lifecycle())
 
 
-def test_extension_driven_process_exit_is_normal_shutdown(tmp_path: Path):
-    _RUNTIME_EVENTS.clear()
-    repo = _create_plugin_repo(tmp_path)
-    manifest = repo / "extension.toml"
-    process_code = (
-        "import pathlib,time;"
-        "p=pathlib.Path('${DATA_DIR}/stop');"
-        "exec('while not p.exists():\\\\n time.sleep(0.01)')"
-    )
-    manifest.write_text(
-        manifest.read_text(encoding="utf-8")
-        .replace(
-            f"{__name__}:_create_config_aware_extension",
-            f"{__name__}:_create_process_stopping_extension",
-        )
-        .replace("import time; time.sleep(30)", process_code),
-        encoding="utf-8",
-    )
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "extension stops worker")
-    store = PluginStore(
-        tmp_path / "runtime" / "plugins",
-        official_sources=[str(repo)],
-    )
-    store.install("demo-plugin", str(repo))
-    base_dir = tmp_path / "core"
-    manager = ExtensionManager(
-        base_dir,
-        config_file=_write_enabled(base_dir, ["demo-plugin"]),
-        plugin_store=store,
-        discover_entry_points=False,
-    )
-
-    async def exercise() -> None:
-        await manager.start(_runtime())
-        assert manager.get_state("demo-plugin")["status"] == "running"
-        await manager.stop()
-
-    asyncio.run(exercise())
-
-    assert _RUNTIME_EVENTS == ["process-stop:start", "process-stop:stop"]
-    assert manager.get_state("demo-plugin")["status"] == "loaded"
-    process = manager.process_manager.statuses("demo-plugin")[0]
-    assert process["status"] == "stopped"
-    assert process["error"] == ""
-
-
 def test_non_strict_missing_desired_plugin_is_reported_without_crashing(
     tmp_path: Path,
 ):
@@ -371,22 +292,12 @@ def test_locked_plugin_content_tampering_is_rejected_at_cold_start(
         )
 
 
-def test_managed_process_exit_degrades_running_plugin(
+def test_runtime_failure_degrades_running_plugin(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ):
     _RUNTIME_EVENTS.clear()
     repo = _create_plugin_repo(tmp_path)
-    manifest = repo / "extension.toml"
-    manifest.write_text(
-        manifest.read_text(encoding="utf-8").replace(
-            "time.sleep(30)",
-            "time.sleep(0.15)",
-        ),
-        encoding="utf-8",
-    )
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "short lived worker")
     store = PluginStore(
         tmp_path / "runtime" / "plugins",
         official_sources=[str(repo)],
@@ -410,18 +321,18 @@ def test_managed_process_exit_degrades_running_plugin(
         runtime = _runtime(reloadables)
         await manager.start(runtime)
         assert manager.is_running("demo-plugin") is True
-        await asyncio.sleep(0.25)
+        await manager._degrade_runtime_extension(
+            "demo-plugin", RuntimeError("运行时失败"), runtime,
+        )
         state = manager.get_state("demo-plugin")
         assert state["status"] == "degraded"
-        assert "异常退出" in state["error"]
+        assert "运行时失败" in state["error"]
         assert _RUNTIME_EVENTS[-1] == "stop"
         assert runtime.tool_registry.unregistered == ["demo-plugin"]
         assert [item.calls for item in reloadables.values()] == [1, 1, 1, 1]
         assert "扩展资源缓存刷新失败: prompt_manager" in caplog.text
         status = manager.get_statuses()[0]
         assert status["status"] == "degraded"
-        assert status["processes"][0]["status"] == "exited"
-        assert "unexpectedly" in status["processes"][0]["error"]
         assert manager.is_running("demo-plugin") is False
         await manager.stop()
 

@@ -245,6 +245,7 @@ def test_plugin_management_routes_preserve_restart_boundary_and_static_page(
 
     page = restarted_client.get("/api/plugins/demo-plugin/ui/index.html")
     assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-cache"
     assert "Plugin page" in page.text
 
     root = restarted_client.get(
@@ -752,7 +753,7 @@ def test_uninstall_failure_restores_enabled_config_and_keeps_lock(
     assert store.get("demo-plugin").pending_action is None
 
 
-def test_plugin_static_page_rejects_escape_and_disabled_plugin(tmp_path: Path):
+def test_plugin_static_page_rejects_plugin_that_is_not_running(tmp_path: Path):
     repo = _create_repo(tmp_path)
     store = PluginStore(
         tmp_path / "runtime" / "plugins",
@@ -766,7 +767,7 @@ def test_plugin_static_page_rejects_escape_and_disabled_plugin(tmp_path: Path):
     except PluginStoreError as exc:
         assert "not running" in str(exc)
     else:
-        raise AssertionError("disabled Plugin page must be rejected")
+        raise AssertionError("plugin that is not running must be rejected")
 
 
 def test_enabled_dependent_guards_dependency_disable_and_uninstall(

@@ -155,8 +155,8 @@ def test_handler_returns_validation_fields_without_input():
         ToolInvocationError("query", exc.value, {"limit": SECRET}),
     )
     error = json.loads(content)["error"]
-    assert error["code"] == "tool_arguments_invalid"
-    assert error["fields"] == [{"field": "limit", "rule": "int_type"}]
+    assert (error["code"], error["reason"], error["retry"]) == ("invalid_argument", "arguments_invalid", "fix_arguments")
+    assert error["fix"]["fields"] == [{"name": "limit", "problem": "invalid_type", "expected": "整数"}]
     assert SECRET not in content
 
 
@@ -196,8 +196,8 @@ def test_tool_node_validation_error_returns_field_feedback():
     message = messages[0]
     assert message.status == "error"
     error = json.loads(message.content)["error"]
-    assert error["code"] == "tool_arguments_invalid"
-    assert error["fields"] == [{"field": "limit", "rule": "int_type"}]
+    assert (error["code"], error["reason"], error["retry"]) == ("invalid_argument", "arguments_invalid", "fix_arguments")
+    assert error["fix"]["fields"] == [{"name": "limit", "problem": "invalid_type", "expected": "整数"}]
     assert SECRET not in message.content
     assert invoked == []
 
@@ -261,12 +261,12 @@ def test_session_runtime_error_safe_fails_without_validation_misclassification()
     assert session.last_error["code"] == "session_failed"
     assert SECRET not in session.last_error["message"]
     assert "HTTP 429" not in session.last_error["message"]
-    assert "tool_arguments_invalid" not in session.last_error["message"]
+    assert "arguments_invalid" not in session.last_error["message"]
     ends = [event for event in events if event["type"] == "tool_end"]
     assert ends
     assert all(event["status"] == "failed" for event in ends)
     assert all(
-        "tool_arguments_invalid" not in str(event.get("result", ""))
+        "arguments_invalid" not in str(event.get("result", ""))
         for event in ends
     )
 
@@ -289,7 +289,7 @@ def test_session_validation_then_corrected_tool_continues_with_status():
         ("invalid", "failed"), ("corrected", "completed"),
     ]
     error = json.loads(ends[0]["result"])["error"]
-    assert error["code"] == "tool_arguments_invalid"
+    assert (error["code"], error["reason"]) == ("invalid_argument", "arguments_invalid")
     assert SECRET not in ends[0]["result"]
     assert json.loads(ends[1]["result"]) == {"ok": True, "count": 3}
     assert session.get_last_assistant_message() == "查询完成，共 3 部作品。"
@@ -301,3 +301,77 @@ def test_raw_validation_error_is_not_invocation_feedback():
     with pytest.raises(ValidationError) as propagated:
         handle_tool_validation_error(exc.value)
     assert propagated.value is exc.value
+
+
+# --- Merged from test_tool_failure_categories.py ---
+"""Known tool failures retain safe categories through session termination."""
+import asyncio
+
+import pytest
+from langchain_core.messages import AIMessageChunk
+
+from src.agent.session import AgentSession
+from src.core.provider_errors import present_session_error
+from src.core.tool_failures import (
+    ToolAuthorizationFailed,
+    ToolRequestTimeout,
+    ToolResolutionConflict,
+)
+
+PRIVATE = "private response credential and user content DO_NOT_LEAK"
+
+
+class _FailureGraph:
+    def __init__(self, error):
+        self.error = error
+        self.calls = 0
+
+    async def astream_events(self, *_args, **_kwargs):
+        self.calls += 1
+        yield {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="")}}
+        raise self.error
+
+
+async def _no_save(*_args, **_kwargs):
+    pass
+
+
+@pytest.mark.parametrize("error_type,code", [
+    (ToolAuthorizationFailed, "tool_authorization_failed"),
+    (ToolRequestTimeout, "tool_request_timeout"),
+    (ToolResolutionConflict, "tool_resolution_conflict"),
+    (ValueError, "session_failed"),
+])
+def test_tool_failure_reaches_error_snapshot_and_single_terminal_without_private_text(error_type, code):
+    async def scenario():
+        error = error_type(PRIVATE)
+        session = AgentSession(session_type="sub", agent_type="test")
+        session.compiled_graph = _FailureGraph(error)
+        session.async_save = _no_save
+        events = []
+
+        async def callback(event):
+            events.append(event)
+
+        with pytest.raises(error_type):
+            await session.send_message("fixture", event_callback=callback)
+        assert session.compiled_graph.calls == 1
+        assert session.last_error["code"] == code
+        assert "provider_error_code" not in session.last_error
+        assert [event["code"] for event in events if event["type"] == "error"] == [code]
+        ends = [event for event in events if event["type"] == "stream_end"]
+        assert len(ends) == 1 and ends[0]["outcome"] == "failed"
+        assert ends[0]["error"]["code"] == code
+        assert PRIVATE not in str(events) + str(session.last_error)
+
+    asyncio.run(scenario())
+
+
+def test_wrapped_typed_tool_failure_is_safe_and_plain_value_error_is_not_inferred():
+    wrapped = RuntimeError(PRIVATE)
+    wrapped.__cause__ = ToolRequestTimeout(PRIVATE)
+    presented = present_session_error(wrapped)
+    assert presented.code == "tool_request_timeout"
+    assert PRIVATE not in presented.message
+    original = ValueError("工具结果必须与全部待解析 tool_call_id 精确匹配 " + PRIVATE)
+    assert present_session_error(original).code == "session_failed"

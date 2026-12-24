@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .task_files import is_task_sidecar_name
+
 
 ACTIVE_TASK_STATUSES = frozenset({
     "pending",
@@ -145,6 +147,8 @@ class ActiveTaskIndex:
                     raise ActiveTaskIndexError(
                         f"unsafe Workflow Task path during index rebuild: {task_path}"
                     )
+                if is_task_sidecar_name(task_path.name):
+                    continue
                 try:
                     document = json.loads(task_path.read_text(encoding="utf-8"))
                 except (OSError, UnicodeError, json.JSONDecodeError) as exc:

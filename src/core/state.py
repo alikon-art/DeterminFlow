@@ -30,4 +30,5 @@ class AgentState(TypedDict):
     status: str
     remaining_rounds: int
     metadata: dict
+    session_usage: dict
     agent_type: str

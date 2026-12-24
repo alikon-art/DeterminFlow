@@ -12,17 +12,18 @@ ScriptNode — 脚本执行节点插件。
 """
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import re
 import os
-import signal
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
+from src.core.execution.resolver import execution_environment_for_target
+from src.core.process_groups import (
+    terminate_process_tree as _terminate_process_tree,
+)
 from .base import BaseNodePlugin, NodeContext, NodeResult
 
 logger = logging.getLogger(__name__)
@@ -54,94 +55,6 @@ _INTERPRETER_MAP = {"shell": "bash", "python": sys.executable}
 
 # stdout/stderr 最大保留字节数
 _MAX_OUTPUT_BYTES = 50 * 1024  # 50KB
-
-
-def _descendant_pids(root_pid: int) -> list[int]:
-    """Return descendants deepest-first for an inherited Executor process group."""
-    try:
-        listing = subprocess.run(
-            ["ps", "-axo", "pid=,ppid="],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    children: dict[int, list[int]] = {}
-    for line in listing.splitlines():
-        try:
-            pid_text, parent_text = line.split()
-            children.setdefault(int(parent_text), []).append(int(pid_text))
-        except (ValueError, TypeError):
-            continue
-    descendants: list[int] = []
-
-    def visit(parent: int) -> None:
-        for child in children.get(parent, []):
-            visit(child)
-            descendants.append(child)
-
-    visit(root_pid)
-    return descendants
-
-
-async def _terminate_process_tree(
-    process: asyncio.subprocess.Process,
-    *,
-    grace_seconds: float = 0.5,
-) -> None:
-    """Terminate a ScriptNode process and every descendant it created."""
-    if process.returncode is not None:
-        return
-    if sys.platform == "win32":
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/PID", str(process.pid), "/T", "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await killer.wait()
-        except (FileNotFoundError, OSError):
-            process.kill()
-    else:
-        inherited_executor_group = (
-            os.getenv("DETERMINFLOW_RUNTIME_ROLE") == "workflow-executor"
-        )
-        targets = (
-            [*_descendant_pids(process.pid), process.pid]
-            if inherited_executor_group
-            else []
-        )
-        try:
-            if inherited_executor_group:
-                for pid in targets:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-            else:
-                os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        try:
-            await asyncio.wait_for(process.wait(), timeout=grace_seconds)
-            return
-        except asyncio.TimeoutError:
-            if inherited_executor_group:
-                for pid in targets:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            else:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    return
-    try:
-        await process.wait()
-    except ProcessLookupError:
-        pass
 
 
 def _truncate(text: str, max_bytes: int = _MAX_OUTPUT_BYTES) -> str:
@@ -337,10 +250,35 @@ class ScriptNode(BaseNodePlugin):
         except (ValueError, TypeError):
             timeout = 300
 
-        # 脚本名安全校验
+        library_attestation: dict | None = None
+        if script_source == "library":
+            # 脚本库来源按 Task 创建时解析并冻结的身份执行：分组、脚本名中的
+            # 参数占位符此时已经展开，名称也已按脚本库规则校验过。
+            from ..runtime_guards import RUNTIME_GUARD_KEY, RUNTIME_GUARD_SCHEMA
+            runtime_guard = node_params.get(RUNTIME_GUARD_KEY)
+            if (
+                not isinstance(runtime_guard, dict)
+                or runtime_guard.get("schema_version") != RUNTIME_GUARD_SCHEMA
+                or not isinstance(
+                    runtime_guard.get("library_script_attestation"),
+                    dict,
+                )
+            ):
+                return NodeResult(
+                    status="failed",
+                    error="Workflow Script Library 运行身份守卫无效",
+                )
+            library_attestation = runtime_guard["library_script_attestation"]
+            script_group = str(library_attestation.get("group") or "").strip()
+            script_name = str(library_attestation.get("script_name") or "").strip()
+            script_type = str(
+                library_attestation.get("script_type") or script_type
+            ).strip()
+
+        # 脚本名安全校验；脚本库名称由脚本库目录按其规则校验
         if not script_name:
             return NodeResult(status="failed", error="脚本名为空")
-        if not _SCRIPT_NAME_RE.match(script_name):
+        if script_source != "library" and not _SCRIPT_NAME_RE.match(script_name):
             return NodeResult(
                 status="failed",
                 error=f"脚本名包含非法字符: {script_name}（仅允许字母、数字、下划线）",
@@ -404,24 +342,8 @@ class ScriptNode(BaseNodePlugin):
             )
 
         if script_source == "library":
-            from ..runtime_guards import RUNTIME_GUARD_KEY, RUNTIME_GUARD_SCHEMA
-            runtime_guard = node_params.get(RUNTIME_GUARD_KEY)
-            if (
-                not isinstance(runtime_guard, dict)
-                or runtime_guard.get("schema_version") != RUNTIME_GUARD_SCHEMA
-                or not isinstance(
-                    runtime_guard.get("library_script_attestation"),
-                    dict,
-                )
-            ):
-                return NodeResult(
-                    status="failed",
-                    error="Workflow Script Library 运行身份守卫无效",
-                )
             try:
-                script_library_catalog.verify_attestation(
-                    runtime_guard["library_script_attestation"]
-                )
+                script_library_catalog.verify_attestation(library_attestation)
             except ScriptLibraryError as exc:
                 return NodeResult(status="failed", error=str(exc))
 
@@ -505,57 +427,31 @@ class ScriptNode(BaseNodePlugin):
             f"cwd={working_dir})"
         )
 
-        process: asyncio.subprocess.Process | None = None
-        try:
-            subprocess_options = {}
-            if sys.platform == "win32":
-                subprocess_options["creationflags"] = (
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-                )
-            elif os.getenv("DETERMINFLOW_RUNTIME_ROLE") != "workflow-executor":
-                subprocess_options["start_new_session"] = True
-            process = await asyncio.create_subprocess_exec(
-                *cmd_line,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=working_dir,
-                env=env,
-                **subprocess_options,
-            )
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(), timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            # 超时后尝试杀进程，读取已产生的部分输出
-            stdout_text = ""
-            stderr_text = ""
-            try:
-                if process is not None:
-                    await _terminate_process_tree(process)
-                    partial_stdout, partial_stderr = await process.communicate()
-                else:
-                    partial_stdout, partial_stderr = b"", b""
-                stdout_text = partial_stdout.decode("utf-8", errors="replace") if partial_stdout else ""
-                stderr_text = partial_stderr.decode("utf-8", errors="replace") if partial_stderr else ""
-            except Exception:
-                pass
+        # 执行器进程属于平台，脚本子进程才是任务的执行位置；进程模式下执行环境在执行器子进程内解析。
+        # 脚本文件来源目前是本机专属。
+        environment = execution_environment_for_target(
+            ctx.execution_target,
+            workspace_path=shared_ws,
+        )
+        command_result = await environment.run_process(
+            cmd_line,
+            cwd=working_dir,
+            env=env,
+            timeout=timeout,
+        )
+        if command_result.timed_out:
+            stdout_text = command_result.stdout.decode("utf-8", errors="replace") if command_result.stdout else ""
+            stderr_text = command_result.stderr.decode("utf-8", errors="replace") if command_result.stderr else ""
             err_msg = f"脚本执行超时（超过 {timeout}s）"
             return _build_result(
                 status="failed", error=err_msg,
                 stdout_text=stdout_text, stderr_text=stderr_text,
                 exit_code=None,
             )
-        except asyncio.CancelledError:
-            if process is not None:
-                await _terminate_process_tree(process)
-            raise
+        exit_code = command_result.exit_code
 
-        assert process is not None
-        exit_code = process.returncode
-
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+        stdout_text = command_result.stdout.decode("utf-8", errors="replace")
+        stderr_text = command_result.stderr.decode("utf-8", errors="replace")
         reject_request = _parse_reject_upstream(stdout_text)
         if reject_request:
             reason, target_node_id = reject_request

@@ -1,0 +1,330 @@
+"""阶段 C：会话令牌、按组放行、loopback 入口与无状态 stdio MCP 桥。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from langchain_core.tools import StructuredTool
+from pydantic import BaseModel, Field
+
+from src.agent.session import AgentSession
+from src.cli_agent import FROZEN_BRIDGE_ARGUMENT, bridge_server
+from src.cli_agent.bridge_routes import router
+from src.cli_agent.session_tokens import SessionTokenRegistry, session_tokens
+from src.cli_agent.tool_bridge_policy import (
+    BRIDGE_DESCRIPTION_PREFIX,
+    bridged_tools,
+    describe_bridged_tool,
+    tool_prompt_lines,
+)
+from src.session.context import get_session_context
+from src.session_runtime.host import SessionHost
+
+
+class EchoArgs(BaseModel):
+    text: str = Field(description="要回显的文本")
+    times: int = 1
+
+
+async def _echo(text: str, times: int = 1) -> str:
+    ctx = get_session_context()
+    return json.dumps({"session_id": ctx.get("session_id"), "parent_id": ctx.get("parent_id"),
+                       "tool_call_id": ctx.get("tool_call_id"), "text": text * times}, ensure_ascii=False)
+
+
+def echo_tool(name: str = "echo") -> StructuredTool:
+    return StructuredTool(name=name, description="回显文本。\n第二行细节", args_schema=EchoArgs, coroutine=_echo)
+
+
+def test_session_tokens_hash_only_and_rotate():
+    registry = SessionTokenRegistry()
+    first = registry.issue("s1")
+    assert registry.resolve(first) == "s1" and registry.has("s1")
+    second = registry.issue("s1")
+    assert registry.resolve(first) is None and registry.resolve(second) == "s1"
+    registry.revoke("s1")
+    assert registry.resolve(second) is None and not registry.has("s1")
+    assert first not in str(vars(registry))
+
+
+def test_bridge_policy_removes_cli_owned_and_forbidden_groups():
+    registry = SimpleNamespace(get_tool_group_id=lambda name: {
+        "read_file": "coding", "execute_command": "coding", "ask_user": "coding",
+        "send_message": "session_main", "delete_session": "session_main",
+        "update_system_prompt": "config", "list_agent_types": "config", "cronjob": "cron",
+    }.get(name, "__ungrouped__"))
+    tools = [SimpleNamespace(name=n, description="d") for n in (
+        "send_message", "read_file", "complete_task", "delete_session", "update_system_prompt",
+        "list_agent_types", "execute_command", "ask_user", "cronjob", "get_task_status", "complete_node_task",
+    )]
+    assert [t.name for t in bridged_tools(tools, registry)] == [
+        "send_message", "complete_task", "list_agent_types", "get_task_status",
+    ]
+    assert [t.name for t in bridged_tools(tools, None)] == [
+        "send_message", "complete_task", "list_agent_types", "get_task_status",
+    ]
+    interactive_main = SimpleNamespace(
+        session_type="main",
+        runtime_scope="interactive",
+        lifecycle_profile="task",
+    )
+    assert [t.name for t in bridged_tools(tools, registry, session=interactive_main)] == [
+        "send_message", "complete_task", "list_agent_types", "ask_user", "get_task_status",
+    ]
+    assert [t.name for t in bridged_tools(tools, None, session=interactive_main)] == [
+        "send_message", "complete_task", "list_agent_types", "ask_user", "get_task_status",
+    ]
+    sub_session = SimpleNamespace(
+        session_type="sub",
+        runtime_scope="interactive",
+        lifecycle_profile="task",
+    )
+    workflow_main = SimpleNamespace(
+        session_type="main",
+        runtime_scope="workflow",
+        lifecycle_profile="task",
+    )
+    assert [t.name for t in bridged_tools(tools, registry, session=sub_session)] == [
+        "send_message", "complete_task", "list_agent_types", "get_task_status",
+    ]
+    assert [t.name for t in bridged_tools(tools, registry, session=workflow_main)] == [
+        "send_message", "complete_task", "list_agent_types", "get_task_status",
+    ]
+    assert tool_prompt_lines([echo_tool()]) == "- echo：回显文本。"
+
+
+def test_bridged_tool_description_prefix_keeps_schema():
+    tool = echo_tool()
+    described = describe_bridged_tool(tool)
+    assert described["name"] == "echo"
+    assert described["description"] == f"{BRIDGE_DESCRIPTION_PREFIX}回显文本。\n第二行细节"
+    assert described["input_schema"] == EchoArgs.model_json_schema()
+
+
+@pytest.fixture
+def bridge_app(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.agent.session.SESSIONS_DIR", tmp_path / "sessions")
+    session = AgentSession(session_id="cli-sub", session_type="sub", parent_id="main-1", agent_type="t",
+                           workspace_path=str(tmp_path))
+    monkeypatch.setattr("src.config.CLI_SESSIONS_DIR", tmp_path / "cli-sessions")
+    host = SessionHost(session, append_prompt="", workspace_path=str(tmp_path))
+    runtime = SimpleNamespace(kind="cli_fixture")
+    session.attach_delegate_runtime(runtime, host=host, tools=[echo_tool()])
+    app = FastAPI()
+    app.include_router(router)
+    app.state.session_manager = SimpleNamespace(sessions={session.session_id: session})
+    token = session_tokens.issue(session.session_id)
+    yield SimpleNamespace(app=app, session=session, token=token)
+    session_tokens.revoke(session.session_id)
+
+
+def test_bridge_routes_require_loopback_and_token(bridge_app):
+    headers = {"Authorization": f"Bearer {bridge_app.token}"}
+    with TestClient(bridge_app.app, client=("127.0.0.1", 40000)) as client:
+        assert client.get("/api/cli-bridge/tools").status_code == 401
+        assert client.get("/api/cli-bridge/tools", headers={"Authorization": "Bearer nope"}).status_code == 401
+        listed = client.get("/api/cli-bridge/tools", headers=headers)
+        assert listed.status_code == 200
+        body = listed.json()
+        assert body["server"] == "determinflow" and body["session_id"] == "cli-sub"
+        assert body["tools"][0]["description"].startswith(BRIDGE_DESCRIPTION_PREFIX)
+        assert body["tools"][0]["input_schema"] == EchoArgs.model_json_schema()
+        called = client.post("/api/cli-bridge/call", headers=headers,
+                             json={"name": "echo", "arguments": {"text": "嗨", "times": 2}, "call_id": "call-9"})
+        assert called.status_code == 200
+        payload = called.json()
+        assert payload["is_error"] is False
+        content = json.loads(payload["content"])
+        assert content == {"session_id": "cli-sub", "parent_id": "main-1", "tool_call_id": "call-9", "text": "嗨嗨"}
+        assert bridge_app.session.delegate_bridge_calls == ["echo"]
+        missing = client.post("/api/cli-bridge/call", headers=headers, json={"name": "nope", "arguments": {}})
+        assert missing.json()["is_error"] is True
+        bad_args = client.post("/api/cli-bridge/call", headers=headers, json={"name": "echo", "arguments": {}})
+        assert bad_args.json()["is_error"] is True and "工具执行失败" in bad_args.json()["content"]
+    with TestClient(bridge_app.app, client=("10.0.0.8", 40000)) as remote:
+        assert remote.get("/api/cli-bridge/tools", headers=headers).status_code == 403
+    session_tokens.revoke("cli-sub")
+    with TestClient(bridge_app.app, client=("127.0.0.1", 40000)) as client:
+        assert client.get("/api/cli-bridge/tools", headers=headers).status_code == 401
+
+
+def test_bridge_server_handlers_forward_token_and_results(tmp_path):
+    token_path = tmp_path / "token"
+    token_path.write_text("secret-token\n", encoding="utf-8")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/api/cli-bridge/tools":
+            return httpx.Response(200, json={"tools": [{"name": "echo", "description": "来自 DeterminFlow 的工具：回显",
+                                                         "input_schema": EchoArgs.model_json_schema()}]})
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"content": f"ran {body['name']} {body['arguments']['text']}", "is_error": False})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            url = "http://127.0.0.1:8020/api/cli-bridge"
+            tools = await bridge_server.fetch_tools(client, url=url, token_path=str(token_path))
+            result = await bridge_server.call_remote(client, "echo", {"text": "x"}, url=url, token_path=str(token_path))
+            return tools, result
+
+    tools, result = asyncio.run(scenario())
+    assert tools[0].name == "echo" and tools[0].inputSchema == EchoArgs.model_json_schema()
+    assert result.isError is False and result.content[0].text == "ran echo x"
+    assert all(req.headers["authorization"] == "Bearer secret-token" for req in seen)
+
+
+class _BridgeStub(BaseHTTPRequestHandler):
+    def _reply(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        return self.headers.get("Authorization") == f"Bearer {self.server.token}"  # type: ignore[attr-defined]
+
+    def do_GET(self):  # noqa: N802
+        if not self._authorized():
+            return self._reply(401, {"detail": "bad token"})
+        self._reply(200, {"tools": [{"name": "echo", "description": "来自 DeterminFlow 的工具：回显",
+                                      "input_schema": EchoArgs.model_json_schema()}]})
+
+    def do_POST(self):  # noqa: N802
+        if not self._authorized():
+            return self._reply(401, {"detail": "bad token"})
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        self.server.calls.append(body)  # type: ignore[attr-defined]
+        self._reply(200, {"content": f"echo:{body['arguments'].get('text', '')}", "is_error": False})
+
+    def log_message(self, *_args):
+        return None
+
+
+@pytest.mark.parametrize("args", [
+    ["-I", str(Path(bridge_server.__file__))],
+    ["-m", "desktop.python.entrypoint", FROZEN_BRIDGE_ARGUMENT],
+], ids=["script", "backend-entry"])
+def test_bridge_server_process_speaks_stdio_mcp(tmp_path, args):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    token_path = tmp_path / "token"
+    token_path.write_text("bridge-token", encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BridgeStub)
+    server.token = "bridge-token"  # type: ignore[attr-defined]
+    server.calls = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=args,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                 "DETERMINFLOW_BRIDGE_URL": f"http://127.0.0.1:{server.server_port}/api/cli-bridge",
+                 "DETERMINFLOW_SESSION_TOKEN_FILE": str(token_path)},
+            cwd=str(tmp_path),
+        )
+
+        async def scenario():
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    init = await session.initialize()
+                    listed = await session.list_tools()
+                    called = await session.call_tool("echo", {"text": "桥"})
+                    return init.serverInfo.name, listed.tools, called
+
+        name, tools, called = asyncio.run(asyncio.wait_for(scenario(), timeout=60))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert name == "determinflow"
+    assert [tool.name for tool in tools] == ["echo"]
+    assert tools[0].description.startswith(BRIDGE_DESCRIPTION_PREFIX)
+    assert called.isError is False and called.content[0].text == "echo:桥"
+    assert server.calls == [{"name": "echo", "arguments": {"text": "桥"}}]  # type: ignore[attr-defined]
+
+
+def test_bridge_server_reaches_loopback_when_env_proxy_is_unreachable(tmp_path):
+    # 父进程往往带有 NO_PROXY=127.0.0.1。这里从子进程环境里去掉 NO_PROXY，
+    # 并把 HTTP_PROXY 指到一个拒绝连接的地址。桥如果仍信任环境代理，这次访问会失败。
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    token_path = tmp_path / "token"
+    token_path.write_text("bridge-token", encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BridgeStub)
+    server.token = "bridge-token"  # type: ignore[attr-defined]
+    server.calls = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = os.environ.copy()
+        for key in ("NO_PROXY", "no_proxy"):
+            env.pop(key, None)
+        dead_proxy = "http://127.0.0.1:9"
+        for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            env[key] = dead_proxy
+        env["DETERMINFLOW_BRIDGE_URL"] = f"http://127.0.0.1:{server.server_port}/api/cli-bridge"
+        env["DETERMINFLOW_SESSION_TOKEN_FILE"] = str(token_path)
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-I", str(Path(bridge_server.__file__))],
+            env=env,
+            cwd=str(tmp_path),
+        )
+
+        async def scenario():
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    return await session.list_tools()
+
+        listed = asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [tool.name for tool in listed.tools] == ["echo"]
+
+
+def test_cli_adapter_prompt_embeds_agent_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.agent.session.SESSIONS_DIR", tmp_path / "sessions")
+    from src.prompts.manager import PromptManager
+    from src.session.prompt_builder import PromptBuilder
+
+    session = AgentSession(session_id="cli-main", session_type="main", agent_type="main",
+                           workspace_path=str(tmp_path), system_prompt="INNER")
+    builder = PromptBuilder(PromptManager())
+    from src.cli_agent.session_factory import build_append_prompt
+    prompt = build_append_prompt(builder, session, SimpleNamespace(description="主代理"), [echo_tool("send_message")])
+    assert "会话 cli-main 运行，Agent 类型 main：主代理" in prompt
+    assert f"工作目录：{tmp_path}" in prompt and "身份：Main" in prompt
+    assert "- send_message：回显文本。" in prompt
+    assert "create_sub_session" in prompt and "CLI 自带的委派工具已关闭" in prompt
+    assert prompt.rstrip().endswith("以下是本 Agent 的职责、Skill 与 Rule：\n\nINNER")
+    fallback = build_append_prompt(None, session, None, [])
+    assert "INNER" in fallback and "没有可经桥使用" in fallback
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_bridge_routes_follow_the_cli_switch(monkeypatch, enabled):
+    from src import config
+    from src.web_server import create_app
+
+    monkeypatch.setattr(config, "CLI_AGENT_SESSIONS_ENABLED", enabled)
+    status = TestClient(create_app()).get("/api/cli-bridge/tools").status_code
+    assert (status != 404) is enabled

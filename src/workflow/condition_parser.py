@@ -92,7 +92,7 @@ class Token:
 _TOKEN_RE = re.compile(r"""
     \s*
     (?:
-        (?P<NUMBER>\d+(?:\.\d+)?)
+        (?P<NUMBER>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)
         |(?P<DSTRING>"[^"]*")
         |(?P<SSTRING>'[^']*')
         |(?P<OP>!=|==|>=|<=|>|<)

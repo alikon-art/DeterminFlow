@@ -1,10 +1,11 @@
+import asyncio
 from typing import Any
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 from src import config
 from src.agent import session
-from src.agent.message_context import compose_user_model_content
 
 
 def test_injection_builder_returns_enabled_sections(
@@ -52,65 +53,16 @@ def test_injection_builder_skips_all_sections_when_master_switch_is_disabled(
     assert session._build_injection_content() == ("", [])
 
 
-def test_disabled_injection_still_composes_product_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(config, "USER_MESSAGE_INJECTION_ENABLED", False)
-    model_context = {
-        "locale": "zh-CN",
-        "page_context": {"surface": "workbench", "resource_key": None},
-        "confirmed_action_observation": None,
-    }
-
-    injection_content, injection_meta = session._build_injection_content()
-    model_content = compose_user_model_content(
-        "查看当前作品",
-        model_context=model_context,
-        injection_meta=injection_meta,
-    )
-
-    assert injection_content == ""
-    assert injection_meta == []
-    assert "<SYSTEM_INJECTION>" not in model_content
-    assert model_content.startswith("<PRODUCT_CONTEXT>\n")
-    assert '"resource_key":null' in model_content
-    assert model_content.endswith(
-        "<USER_MESSAGE>\n查看当前作品\n</USER_MESSAGE>"
-    )
-
-
-def test_product_context_is_composed_for_model_without_replacing_display_content() -> None:
-    model_context = {
-        "locale": "zh-CN",
-        "page_context": {"surface": "workbench", "resource_key": None},
-        "confirmed_action_observation": None,
-    }
-
-    model_content = compose_user_model_content(
-        "查看当前作品",
-        model_context=model_context,
-    )
-
-    assert model_content.startswith("<PRODUCT_CONTEXT>\n")
-    assert '"resource_key":null' in model_content
-    assert '"confirmed_action_observation":null' in model_content
-    assert model_content.endswith(
-        "<USER_MESSAGE>\n查看当前作品\n</USER_MESSAGE>"
-    )
-
-
-def test_record_restore_rebuilds_identical_model_input_from_structured_snapshot() -> None:
-    model_context = {
-        "locale": "zh-CN",
-        "page_context": {"surface": "workbench", "resource_key": None},
-    }
+def test_record_restore_rebuilds_identical_model_input_and_ignores_product_context() -> None:
+    injection_meta = [{"name": "request-time", "content": "date=2026-01-01", "token_estimate": 3}]
     original = session.AgentSession(session_type="sub", agent_type="test")
     original.record = [
         {
             "id": "msg_00001",
             "type": "user",
             "content": "查看当前作品",
-            "model_context": model_context,
+            "injection_meta": injection_meta,
+            "model_context": {"locale": "zh-CN"},
         }
     ]
 
@@ -120,9 +72,48 @@ def test_record_restore_rebuilds_identical_model_input_from_structured_snapshot(
 
     assert original.record[0]["content"] == "查看当前作品"
     assert serialized[-1]["content"] == "查看当前作品"
-    assert serialized[-1]["model_context"] == model_context
+    assert serialized[-1]["injection_meta"] == injection_meta
+    assert "model_context" not in serialized[-1]
+    assert first_model_input == (
+        "<SYSTEM_INJECTION>\ndate=2026-01-01\n</SYSTEM_INJECTION>\n"
+        "<USER_MESSAGE>\n查看当前作品\n</USER_MESSAGE>"
+    )
 
     restored = session.AgentSession(session_type="sub", agent_type="test")
     restored.context = {"messages": serialized}
     restored._restore_lc_from_context()
     assert restored.lc_messages[-1].content == first_model_input
+
+
+def test_ordinary_user_snapshots_and_projection_keep_legacy_fields() -> None:
+    ordinary = session.AgentSession(session_type="sub", agent_type="test")
+    receipt = {"turn_id": "native-turn", "state": "received"}
+    attachments = [{"name": "report.md", "absolute_path": "/tmp/report.md"}]
+    message = HumanMessage(
+        content="model prompt", name="user_name", id="native-message",
+        additional_kwargs={"display_content": "display text", "record_message_id": "msg_00001",
+                           "input_receipt": receipt, "attachments": attachments},
+    )
+    ordinary.lc_messages = [message]
+
+    context = {"role": "user", "content": "display text", "name": "user_name", "input_receipt": receipt}
+    assert ordinary._serialize_lc_messages(ordinary.lc_messages) == [context]
+    assert ordinary.get_model_input_messages() == [{**context, "content": "model prompt"}]
+
+    projected = ordinary._checkpoint_record_entry(message)
+    assert projected == {
+        "type": "user", "content": "display text", "name": "user_name",
+        "input_receipt": receipt, "attachments": attachments,
+    }
+    assert ordinary._checkpoint_entry_key({**projected, "id": "msg_00001"}) == ("user", "display text", ())
+    assert asyncio.run(ordinary._append_to_record(message)) == {
+        "type": "user", "content": "model prompt", "name": "user_name", "id": "msg_00001",
+    }
+
+    ordinary.context = {"messages": [{**context, "id": "msg_00001", "attachments": attachments}]}
+    ordinary.record = [{**projected, "id": "msg_00001"}]
+    for restore in (ordinary._restore_lc_from_context, ordinary._restore_lc_from_record):
+        restore()
+        restored = ordinary.lc_messages[-1]
+        assert restored.id is None
+        assert restored.additional_kwargs == {"input_receipt": receipt}

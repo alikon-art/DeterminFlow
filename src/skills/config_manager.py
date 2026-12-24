@@ -7,17 +7,19 @@ import os
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
+from src.resources.policy import ResourceWritePolicy
 
 logger = logging.getLogger(__name__)
 
 
-class SkillConfigManager:
+class SkillConfigManager(ResourceWritePolicy):
     """
     管理不随 SKILL.md 分发的本地运行设置。
 
     配置存储在 config/skills_config.json 中，包括启用状态、自动注入、
     优先级、适用范围覆盖和分组关系。
     """
+    resource_type = "skills"
 
     def __init__(self, config_file: Path, config_store=None):
         self.config_file = config_file
@@ -42,7 +44,7 @@ class SkillConfigManager:
             except (IOError, OSError) as e:
                 logger.warning(f"创建默认 skills 配置失败（内存中使用默认值）: {e}")
             return default_config
-
+        
         try:
             with open(self.config_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
@@ -55,6 +57,7 @@ class SkillConfigManager:
         config["last_updated"] = datetime.now(timezone.utc).isoformat()
         if self._config_store is not None:
             self._config_store.save(config)
+            self._config = self._config_store.load()
             return
         tmp_path = str(self.config_file) + ".tmp"
         try:
@@ -97,6 +100,7 @@ class SkillConfigManager:
         Returns:
             True 如果设置成功
         """
+        self.assert_writable(section, skill_id, [key])
         try:
             if section not in self._config:
                 self._config[section] = {}
@@ -135,14 +139,15 @@ class SkillConfigManager:
         设置 skill 的自动注入配置。
 
         新配置只写 skill_configs；skills 节仅保留分组关系。
-
+        
         Args:
             skill_id: skill ID
             value: 是否自动注入
-
+        
         Returns:
             True 如果设置成功
         """
+        self.assert_writable("skill_configs", skill_id, ["auto_inject"])
         try:
             self._config.setdefault("skill_configs", {}).setdefault(skill_id, {})[
                 "auto_inject"
@@ -176,19 +181,19 @@ class SkillConfigManager:
     def get_groups(self) -> list[dict]:
         """
         获取所有技能组
-
+        
         Returns:
             技能组列表，每个组包含 id, name, description
         """
         return self._config.get("groups", [])
-
+    
     def get_skills_in_group(self, group_id: str) -> list[str]:
         """
         获取组内的 skill ID 列表（通过计算得到）
-
+        
         Args:
             group_id: 组ID
-
+        
         Returns:
             属于该组的 skill ID 列表
         """
@@ -201,10 +206,10 @@ class SkillConfigManager:
     def get_group(self, group_id: str) -> dict | None:
         """
         获取指定技能组
-
+        
         Args:
             group_id: 组ID
-
+        
         Returns:
             技能组信息，不存在时返回 None
         """
@@ -216,23 +221,24 @@ class SkillConfigManager:
     def create_group(self, group_data: dict) -> dict | None:
         """
         创建新技能组
-
+        
         Args:
             group_data: 组数据，至少包含 id, name
-
+        
         Returns:
             创建的组信息。ID 冲突或异常时返回 None。
             调用方可通过先调用 get_group() 区分"ID 冲突"和"真正失败"。
         """
+        self.assert_writable("groups", group_data["id"], group_data, operation="create")
         try:
             if "groups" not in self._config:
                 self._config["groups"] = []
-
+            
             # 检查 ID 是否已存在
             if any(g["id"] == group_data["id"] for g in self._config["groups"]):
                 logger.warning(f"技能组 {group_data['id']} 已存在，跳过创建")
                 return None
-
+            
             new_group = {
                 "id": group_data["id"],
                 "name": group_data.get("name", group_data["id"]),
@@ -249,14 +255,15 @@ class SkillConfigManager:
     def update_group(self, group_id: str, group_data: dict) -> bool:
         """
         更新技能组
-
+        
         Args:
             group_id: 组ID
             group_data: 更新的字段
-
+        
         Returns:
             True 如果更新成功
         """
+        self.assert_writable("groups", group_id, group_data)
         try:
             groups = self._config.get("groups", [])
             for i, g in enumerate(groups):
@@ -277,13 +284,17 @@ class SkillConfigManager:
     def delete_group(self, group_id: str) -> bool:
         """
         删除技能组
-
+        
         Args:
             group_id: 组ID
-
+        
         Returns:
             True 如果删除成功
         """
+        self.assert_writable("groups", group_id, operation="delete")
+        for skill_id, config in self._config.get("skills", {}).items():
+            if group_id in config.get("group_ids", []):
+                self.assert_writable("skills", skill_id, ["group_ids"])
         try:
             groups = self._config.get("groups", [])
             new_groups = [g for g in groups if g["id"] != group_id]
@@ -304,7 +315,7 @@ class SkillConfigManager:
 
     def get_skill_group_ids(self, skill_id: str) -> list[str]:
         """获取 skill 所属的组ID列表"""
-        return self._get_skill_config(skill_id, "group_ids", [])
+        return list(self._get_skill_config(skill_id, "group_ids", []))
 
     def set_skill_group_ids(self, skill_id: str, group_ids: list[str]) -> bool:
         """设置 skill 所属的组ID列表。同时移除旧的 agent_types 字段。"""
@@ -336,7 +347,7 @@ class SkillConfigManager:
     def get_auto_inject_skills(self) -> list[str]:
         """
         获取所有标记为自动注入的 skill IDs
-
+        
         Returns:
             skill ID 列表
         """
@@ -367,6 +378,7 @@ class SkillConfigManager:
 
     def set_scope_override(self, skill_id: str, scope: str | None) -> bool:
         """设置或清除本地适用范围覆盖。"""
+        self.assert_writable("skill_configs", skill_id, ["scope_override"])
         if scope not in {None, "all", "workflow"}:
             return False
         try:
@@ -423,6 +435,7 @@ class SkillConfigManager:
         Returns:
             True 如果移除成功
         """
+        self.assert_writable("skills", skill_id, operation="delete")
         try:
             found = False
             if skill_id in self._config.get("skills", {}):
@@ -446,30 +459,33 @@ class SkillConfigManager:
     ) -> bool:
         """
         同步配置文件与目录中的skills
-
+        
         Args:
             skill_ids: 目录中存在的skill ID列表
-
+        
         Returns:
             True 如果同步成功
         """
         try:
             changed = False
+            plugin_ids = self.plugin_item_ids()
 
             # 确保skills配置存在
             if "skills" not in self._config:
                 self._config["skills"] = {}
                 changed = True
-
+            
             # 确保skill_configs配置存在
             if "skill_configs" not in self._config:
                 self._config["skill_configs"] = {}
                 changed = True
-
+            
             defaults = defaults or {}
 
             # 迁移旧的重复运行设置，保留原有行为。
             for skill_id, legacy in self._config["skills"].items():
+                if skill_id in plugin_ids:
+                    continue
                 runtime = self._config["skill_configs"].setdefault(skill_id, {})
                 for key in ("auto_inject", "priority", "agent_types"):
                     if key in legacy and key not in runtime:
@@ -478,7 +494,9 @@ class SkillConfigManager:
                     if key in legacy:
                         del legacy[key]
                         changed = True
-            for runtime in self._config["skill_configs"].values():
+            for skill_id, runtime in self._config["skill_configs"].items():
+                if skill_id in plugin_ids:
+                    continue
                 if "workflow_only" in runtime:
                     if "scope_override" not in runtime:
                         runtime["scope_override"] = (
@@ -489,6 +507,8 @@ class SkillConfigManager:
 
             # 为目录中存在但配置中缺少的skill添加默认配置
             for skill_id in skill_ids:
+                if skill_id in plugin_ids:
+                    continue
                 # 检查skills配置（不自动分配组，由管理员显式分配）
                 if skill_id not in self._config["skills"]:
                     self._config["skills"][skill_id] = {}
@@ -534,7 +554,7 @@ class SkillConfigManager:
                     ):
                         runtime["agent_types"] = agent_types
                         changed = True
-
+            
             # 确保default组存在
             groups = self._config.get("groups", [])
             default_group_exists = any(g["id"] == "default" for g in groups)
@@ -547,7 +567,7 @@ class SkillConfigManager:
                 self._config["groups"] = groups
                 changed = True
                 logger.info("创建默认技能组")
-
+            
             if changed:
                 self._save()
             logger.info(f"配置同步完成，共同步 {len(skill_ids)} 个skills")
@@ -559,7 +579,7 @@ class SkillConfigManager:
     def get_skill_configs(self) -> dict:
         """
         获取所有skill的配置（skill_configs部分）
-
+        
         Returns:
             {skill_id: config} 字典
         """

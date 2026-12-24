@@ -27,6 +27,23 @@ def _tool_result(call_id: str, content: str) -> ToolMessage:
     )
 
 
+def _run_llm(coro):
+    """Run one LLM node without a session left in the process context.
+
+    ``_make_llm_node`` passes ``config`` only when that context holds a
+    session and checkpointing is enabled. Another test in the same worker
+    can leave both in place. These fakes then fail before the assertion.
+    """
+    from src.session.context import get_session_context, set_session_context
+
+    previous = dict(get_session_context())
+    set_session_context()
+    try:
+        return asyncio.run(coro)
+    finally:
+        set_session_context(**previous)
+
+
 def test_micro_preserves_recent_tool_results_but_clips_oversized_history(monkeypatch):
     strategy = MicroCompactStrategy()
     monkeypatch.setattr(
@@ -96,14 +113,14 @@ def test_emergency_tool_compaction_clips_recent_results_only_when_request_is_ove
     assert "Tool result clipped" in emergency[-1].content
 
 
-def test_tool_result_clipping_respects_existing_mixed_language_estimator():
+def test_tool_result_clipping_respects_unified_token_count():
     content = "中文开头" + ("内容" * 3000) + "english-tail"
 
     clipped = MicroCompactStrategy._clip_content(content, target_tokens=120)
 
-    from src.core.utils import estimate_tokens
+    from src.core.token_count import count_text
 
-    assert estimate_tokens(clipped) <= 120
+    assert count_text(clipped) <= 120
     assert clipped.startswith("中文开头")
     assert clipped.endswith("english-tail")
 
@@ -337,7 +354,7 @@ def test_llm_node_retries_only_current_request_after_context_overflow(monkeypatc
         HumanMessage(content="current"),
     ]
 
-    result = asyncio.run(
+    result = _run_llm(
         node(
             {
                 "messages": messages,
@@ -374,7 +391,7 @@ def test_llm_node_preflight_clips_a_just_returned_oversized_tool_result(monkeypa
     node = _make_llm_node(model, [])
     giant = "latest-head-" + ("z" * 8000) + "-latest-tail"
 
-    result = asyncio.run(
+    result = _run_llm(
         node(
             {
                 "messages": [
@@ -412,7 +429,7 @@ def test_compressor_llm_node_never_reactive_discards_history(monkeypatch):
     ]
 
     try:
-        asyncio.run(
+        _run_llm(
             node(
                 {
                     "messages": messages,

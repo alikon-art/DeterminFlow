@@ -1,47 +1,40 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
-import plistlib
+import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
+from desktop.python import entrypoint
 from desktop.python.entrypoint import _run_python_compatibility_mode
 from desktop.python.runtime import (
     refresh_official_plugin_sources,
     seed_bundled_plugins,
     seed_user_config,
 )
-from desktop.scripts import official_plugin_lock as plugin_lock_module
-from src.extension_host.source_config import PluginSourceConfig
+from desktop.scripts import build_backend as build_module
 from desktop.scripts import stage_defaults as defaults_module
-from desktop.scripts.create_update_manifest import create_manifest
-from desktop.scripts.generate_macos_icon import BRAND_SVG_RELATIVE, generate_macos_icon
 from desktop.scripts.install_macos_build_dependencies import (
+    CLAUDE_AGENT_SDK,
     MACOS_WHEEL_PLATFORM,
+    PACKAGING_TOOLS,
     build_macos_dependency_commands,
 )
-from desktop.scripts.publish_r2_release import (
-    IMMUTABLE_CACHE_CONTROL,
-    LATEST_CACHE_CONTROL,
-    R2Publisher,
-    publish_release,
-)
-from desktop.scripts.verify_bundle import (
-    assert_no_updater_artifacts,
+from desktop.scripts.smoke_backend import _assert_single_process
+from desktop.scripts.smoke_cli_sessions import install_fake_cli, shell_environment
+from desktop.scripts.verify_backend import (
+    CLAUDE_AGENT_SDK_VERSION,
     verify_bundled_plugins,
+    verify_claude_agent_sdk_files,
     verify_defaults,
-    verify_icns,
-    verify_macos_app_bundle,
-    verify_macos_arm64_executable,
-    verify_macos_dmg,
-    verify_updater_signature,
-    verify_windows_gui_executable,
-    write_checksum,
+    verify_lgpl_pyte_files,
+    verify_license_texts,
+    verify_python_license,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -62,243 +55,14 @@ def test_desktop_backend_bundles_anthropic_provider() -> None:
     assert 'collect_submodules("langchain_anthropic")' in spec
 
 
-def test_tauri_bundle_is_a_per_user_nsis_installer() -> None:
-    config = json.loads(
-        (REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(
-            encoding="utf-8"
-        )
-    )
-
-    bundle = config["bundle"]
-    nsis = bundle["windows"]["nsis"]
-
-    assert config["productName"] == "DeterminFlow"
-    assert bundle["targets"] == ["nsis"]
-    assert bundle["createUpdaterArtifacts"] is True
-    assert bundle["icon"] == ["icons/icon.ico", "icons/icon.png"]
-    assert nsis["installMode"] == "currentUser"
-    assert nsis["installerIcon"] == "icons/icon.ico"
-    assert nsis["installerHooks"] == "./windows/installer-hooks.nsh"
-    assert nsis["uninstallerIcon"] == "icons/icon.ico"
-    assert nsis["headerImage"] == "images/nsis-header.bmp"
-    assert nsis["sidebarImage"] == "images/nsis-sidebar.bmp"
-    assert nsis["uninstallerHeaderImage"] == "images/nsis-header.bmp"
-    assert (
-        bundle["windows"]["webviewInstallMode"]["type"]
-        == "downloadBootstrapper"
-    )
-
-    build_script = (REPO_ROOT / "desktop" / "src-tauri" / "build.rs").read_text(
-        encoding="utf-8"
-    )
-    onboarding_capability = json.loads(
-        (
-            REPO_ROOT
-            / "desktop"
-            / "src-tauri"
-            / "capabilities"
-            / "desktop-onboarding.json"
-        ).read_text(encoding="utf-8")
-    )
-    assert '"get_desktop_onboarding_status"' in build_script
-    assert '"set_desktop_onboarding_status"' in build_script
-    assert onboarding_capability["remote"]["urls"] == [
-        "http://127.0.0.1:*/*"
-    ]
-    assert onboarding_capability["permissions"] == [
-        "allow-get-desktop-onboarding-status",
-        "allow-set-desktop-onboarding-status",
-    ]
-
-    updater = config["plugins"]["updater"]
-    assert updater["endpoints"] == [
-        "https://downloads.determinflow.com/desktop/stable/latest.json"
-    ]
-    assert len(updater["pubkey"]) > 100
-    assert b"minisign public key" in base64.b64decode(
-        updater["pubkey"], validate=True
-    )
-
-    icons_dir = REPO_ROOT / "desktop" / "src-tauri" / "icons"
-    assert (icons_dir / "icon.ico").stat().st_size > 1024
-    assert (icons_dir / "icon.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-
-    images_dir = REPO_ROOT / "desktop" / "src-tauri" / "images"
-    for name, dimensions in {
-        "nsis-header.bmp": (150, 57),
-        "nsis-sidebar.bmp": (164, 314),
-    }.items():
-        image = (images_dir / name).read_bytes()
-        assert image[:2] == b"BM"
-        assert int.from_bytes(image[18:22], "little") == dimensions[0]
-        assert int.from_bytes(image[22:26], "little") == dimensions[1]
-
-
-def test_desktop_update_capability_only_trusts_the_bundled_loopback_ui() -> None:
-    capability = json.loads(
-        (REPO_ROOT / "desktop" / "src-tauri" / "capabilities" / "desktop-update.json")
-        .read_text(encoding="utf-8")
-    )
-
-    assert capability["windows"] == ["main"]
-    assert capability["remote"]["urls"] == ["http://127.0.0.1:*/*"]
-    assert capability["permissions"] == [
-        "allow-check-update-sources",
-        "allow-prepare-for-update",
-        "core:app:allow-version",
-        "updater:default",
-        "process:allow-restart",
-    ]
-
-
-def test_desktop_announcement_capability_allows_only_the_bundled_loopback_ui() -> None:
-    build_script = (REPO_ROOT / "desktop" / "src-tauri" / "build.rs").read_text(
-        encoding="utf-8"
-    )
-    main_source = (REPO_ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(
-        encoding="utf-8"
-    )
-    capability = json.loads(
-        (
-            REPO_ROOT
-            / "desktop"
-            / "src-tauri"
-            / "capabilities"
-            / "desktop-announcements.json"
-        ).read_text(encoding="utf-8")
-    )
-
-    assert '"get_desktop_announcement_state"' in build_script
-    assert '"set_desktop_announcement_state"' in build_script
-    assert "mod announcements;" in main_source
-    assert "announcements::get_desktop_announcement_state," in main_source
-    assert "announcements::set_desktop_announcement_state," in main_source
-    assert capability["windows"] == ["main"]
-    assert capability["remote"]["urls"] == ["http://127.0.0.1:*/*"]
-    assert capability["permissions"] == [
-        "allow-get-desktop-announcement-state",
-        "allow-set-desktop-announcement-state",
-    ]
-
-
-def test_desktop_file_drop_capability_only_trusts_the_bundled_loopback_ui() -> None:
-    capability = json.loads(
-        (REPO_ROOT / "desktop" / "src-tauri" / "capabilities" / "desktop-file-drop.json")
-        .read_text(encoding="utf-8")
-    )
-
-    assert capability["windows"] == ["main"]
-    assert capability["remote"]["urls"] == ["http://127.0.0.1:*/*"]
-    assert capability["permissions"] == ["core:event:default"]
-
-
-def test_tauri_release_shell_uses_the_windows_gui_subsystem() -> None:
-    main_source = (REPO_ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(
-        encoding="utf-8"
-    )
-
-    assert (
-        '#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]'
-        in main_source
-    )
-
-
-def test_desktop_external_links_open_in_the_system_browser() -> None:
-    main_source = (REPO_ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(
-        encoding="utf-8"
-    )
-    cargo = (REPO_ROOT / "desktop" / "src-tauri" / "Cargo.toml").read_text(
-        encoding="utf-8"
-    )
-
-    assert 'tauri-plugin-opener = "2.5.4"' in cargo
-    assert ".on_new_window(" in main_source
-    assert "is_allowed_external_url(&url)" in main_source
-    assert "tauri_plugin_opener::open_url(" in main_source
-    assert "tauri::webview::NewWindowResponse::Deny" in main_source
-
-
-def test_desktop_lifecycle_cleans_up_the_backend_before_every_exit() -> None:
-    main_source = (REPO_ROOT / "desktop" / "src-tauri" / "src" / "main.rs").read_text(
-        encoding="utf-8"
-    )
-    updater_context = (
-        REPO_ROOT / "web" / "src" / "desktop-updater" / "context.tsx"
-    ).read_text(encoding="utf-8")
-    hooks = (
-        REPO_ROOT
-        / "desktop"
-        / "src-tauri"
-        / "windows"
-        / "installer-hooks.nsh"
-    ).read_text(encoding="utf-8")
-    updater_source = (
-        REPO_ROOT / "desktop" / "src-tauri" / "src" / "updater.rs"
+def test_desktop_backend_ships_runtime_data_without_frontend_or_executor_worker() -> None:
+    spec = (
+        REPO_ROOT / "desktop" / "pyinstaller" / "determinflow-backend.spec"
     ).read_text(encoding="utf-8")
 
-    single_instance = main_source.index("tauri_plugin_single_instance::init")
-    process_plugin = main_source.index("tauri_plugin_process::init")
-    updater_plugin = main_source.index("tauri_plugin_updater::Builder::new")
-    assert single_instance < process_plugin < updater_plugin
-    assert "fn prepare_for_update" in main_source
-    assert "prepare_for_update," in main_source
-    assert "updater::check_update_sources," in main_source
-    assert "releases/latest/download/latest.json" in updater_source
-    assert "downloads.determinflow.com/desktop/stable/latest.json" in updater_source
-    assert "gitee.com/api/v5/repos/alikon/DeterminFlow/releases/latest" in updater_source
-    assert "join3(r2, github, gitee)" in updater_source
-    assert "primary: UpdateSource::Gitee" in updater_source
-    assert "fallback: Some(UpdateSource::Github)" in updater_source
-    assert "fallback_rid" in updater_source
-    assert 'invoke<UpdateMetadata | null>("check_update_sources")' in updater_context
-    assert "downloadUpdateWithFallback(" in updater_context
-    assert "fallbackRid" in updater_context
-    assert 'matches!(event, RunEvent::Exit)' in main_source
-    assert main_source.count(".stop();") >= 2
-    download = updater_context.index("await candidate.download(")
-    prepare = updater_context.index('await invoke("prepare_for_update")')
-    install = updater_context.index("await downloadedResource.install()")
-    assert download < prepare < install
-    assert "downloadAndInstall" not in updater_context
-    assert "NSIS_HOOK_PREINSTALL" in hooks
-    assert "NSIS_HOOK_PREUNINSTALL" in hooks
-    assert "/IM determinflow-backend.exe" in hooks
-
-
-def test_desktop_workflow_builds_candidates_and_publishes_tags() -> None:
-    workflow = (
-        REPO_ROOT / ".github" / "workflows" / "desktop-windows.yml"
-    ).read_text(encoding="utf-8")
-
-    assert "runs-on: windows-2025" in workflow
-    assert "matrix.flavor" in workflow
-    assert "--flavor ${{ matrix.flavor }}" in workflow
-    assert "desktop/scripts/smoke_backend.py" in workflow
-    assert "desktop/scripts/smoke_installer.ps1" in workflow
-    assert '-Flavor "${{ matrix.flavor }}"' in workflow
-    assert "--expected-flavor ${{ matrix.flavor }}" in workflow
-    assert "--desktop-executable" in workflow
-    assert "actions/upload-artifact@v4" in workflow
-    assert "actions/download-artifact@v4" in workflow
-    assert "TAURI_SIGNING_PRIVATE_KEY" in workflow
-    assert "--updater-signature" in workflow
-    assert "tauri-action" not in workflow
-    assert "softprops/action-gh-release" not in workflow
-    assert "gh release create" in workflow.lower()
-    assert "contents: write" in workflow
-    assert "needs: [build, build-macos]" in workflow
-    assert "uses: ./.github/workflows/desktop-macos.yml" in workflow
-    assert "pattern: DeterminFlow-*" in workflow
-    assert "release-assets/latest.json" in workflow
-    assert "desktop/scripts/publish_r2_release.py" in workflow
-    assert "R2_DISTRIBUTION_ENABLED" in workflow
-
-    installer_smoke = (
-        REPO_ROOT / "desktop" / "scripts" / "smoke_installer.ps1"
-    ).read_text(encoding="utf-8")
-    assert "CloseMainWindow" in installer_smoke
-    assert "Second launch created duplicate Controllers" in installer_smoke
-    assert "NSIS reinstall with a stale backend" in installer_smoke
+    assert "web" not in spec
+    assert "executor_worker" not in spec
+    assert '"src/core/tokenizers"' in spec
 
 
 def test_stage_defaults_uses_sanitized_overrides(
@@ -529,24 +293,6 @@ def test_bundled_plugin_verifier_rejects_empty_snapshot(tmp_path: Path) -> None:
         verify_bundled_plugins(tmp_path)
 
 
-def test_desktop_versions_are_consistent() -> None:
-    tauri = json.loads(
-        (REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    package = json.loads(
-        (REPO_ROOT / "desktop" / "package.json").read_text(encoding="utf-8")
-    )
-    cargo = (REPO_ROOT / "desktop" / "src-tauri" / "Cargo.toml").read_text(
-        encoding="utf-8"
-    )
-
-    assert tauri["version"] == "1.1.1"
-    assert package["version"] == tauri["version"]
-    assert f'version = "{tauri["version"]}"' in cargo
-
-
 def test_frozen_backend_can_execute_python_workflow_scripts(tmp_path: Path) -> None:
     output = tmp_path / "result.txt"
     script = tmp_path / "workflow.py"
@@ -559,6 +305,52 @@ def test_frozen_backend_can_execute_python_workflow_scripts(tmp_path: Path) -> N
 
     assert _run_python_compatibility_mode([str(script), str(output)]) is True
     assert output.read_text(encoding="utf-8") == "ok"
+
+
+def test_backend_entry_runs_only_the_tool_bridge_for_its_argument(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr("src.cli_agent.bridge_server.run", lambda: calls.append("bridge"))
+    monkeypatch.setattr(entrypoint, "prepare_runtime", lambda *_args: calls.append("server"))
+
+    assert entrypoint.main(["--cli-tool-bridge"]) == 0
+    assert calls == ["bridge"]
+
+
+def test_backend_entry_still_starts_the_server(monkeypatch, tmp_path: Path) -> None:
+    calls = []
+    monkeypatch.setattr("src.cli_agent.bridge_server.run", lambda: calls.append("bridge"))
+    monkeypatch.setattr(entrypoint, "prepare_runtime", lambda *args: calls.append(args))
+    monkeypatch.setattr("uvicorn.run", lambda _app, **options: calls.append(options["port"]))
+
+    assert entrypoint.main(["--port", "8123", "--user-data-dir", str(tmp_path)]) == 0
+    assert calls == [(tmp_path, 8123), 8123]
+
+
+def test_tool_bridge_process_does_not_load_the_backend() -> None:
+    code = (
+        "import sys\n"
+        "import desktop.python.entrypoint, src.cli_agent.bridge_server\n"
+        "print(*sorted(name for name in sys.modules if name.split('.')[0] in ('src', 'sqlalchemy', 'langgraph')))\n"
+    )
+    loaded = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+    ).stdout.split()
+    assert loaded == ["src", "src.cli_agent", "src.cli_agent.bridge_server"]
+
+
+def test_desktop_backend_bundles_the_tool_bridge() -> None:
+    spec = (
+        REPO_ROOT / "desktop" / "pyinstaller" / "determinflow-backend.spec"
+    ).read_text(encoding="utf-8")
+    assert '"src.cli_agent.bridge_server"' in spec
+    assert 'collect_submodules(\n    "mcp",' in spec
+
+
+def test_desktop_backend_bundles_the_pinned_token_vocabulary() -> None:
+    spec = (
+        REPO_ROOT / "desktop" / "pyinstaller" / "determinflow-backend.spec"
+    ).read_text(encoding="utf-8")
+    assert '(str(core_tokenizers), "src/core/tokenizers")' in spec
 
 
 def test_runtime_config_consumers_follow_redirected_config_dir(tmp_path: Path) -> None:
@@ -591,190 +383,6 @@ def test_runtime_config_consumers_follow_redirected_config_dir(tmp_path: Path) -
     )
 
 
-def test_checksum_file_is_portable_across_line_endings(tmp_path: Path) -> None:
-    installer = tmp_path / "DeterminFlow-setup.exe"
-    installer.write_bytes(b"installer")
-
-    checksum = write_checksum(installer)
-
-    assert checksum.read_bytes().endswith(b"\n")
-    assert b"\r\n" not in checksum.read_bytes()
-
-
-def test_updater_signature_and_static_manifest(tmp_path: Path) -> None:
-    installer = tmp_path / "DeterminFlow 1.1.0-setup.exe"
-    installer.write_bytes(b"installer")
-    signature = installer.with_suffix(installer.suffix + ".sig")
-    signature.write_text(
-        base64.b64encode(b"signature" * 16).decode("ascii"), encoding="utf-8"
-    )
-
-    verify_updater_signature(signature)
-    manifest = create_manifest(
-        version="1.1.0",
-        installer=installer,
-        signature=signature,
-        base_url="https://github.com/alikon-art/DeterminFlow/releases/download/v1.1.0",
-        notes="桌面更新",
-        pub_date="2026-08-04T00:00:00Z",
-    )
-
-    assert manifest["version"] == "1.1.0"
-    platform = manifest["platforms"]["windows-x86_64"]
-    assert platform["url"].endswith("/DeterminFlow%201.1.0-setup.exe")
-    assert platform["signature"] == signature.read_text(encoding="utf-8")
-
-
-def test_r2_publisher_rejects_changed_immutable_objects(tmp_path: Path) -> None:
-    asset = tmp_path / "asset.exe"
-    asset.write_bytes(b"new")
-
-    def runner(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout=json.dumps(
-                {"ContentLength": 3, "Metadata": {"sha256": "different"}}
-            ),
-            stderr="",
-        )
-
-    publisher = R2Publisher(
-        bucket="downloads",
-        endpoint_url="https://example.r2.cloudflarestorage.com",
-        public_base_url="https://downloads.determinflow.com",
-        runner=runner,
-    )
-
-    with pytest.raises(RuntimeError, match="immutable R2 object"):
-        publisher.publish_immutable(asset, "desktop/releases/v1.2.3/asset.exe")
-
-
-@pytest.mark.parametrize("revision", [None, "a" * 40])
-def test_r2_release_publishes_latest_only_after_verified_assets(tmp_path: Path, revision: str | None) -> None:
-    assets = tmp_path / "assets"
-    assets.mkdir()
-    installer = assets / "DeterminFlow_1.2.3_x64-setup.exe"
-    installer.write_bytes(b"installer")
-    installer.with_suffix(".exe.sig").write_text("signed", encoding="utf-8")
-    (assets / "DeterminFlow_1.2.3_x64-full-setup.exe").write_bytes(b"full")
-    (assets / "DeterminFlow_1.2.3_aarch64.dmg").write_bytes(b"mac core")
-    (assets / "DeterminFlow_1.2.3_aarch64-full.dmg").write_bytes(b"mac full")
-    notes = tmp_path / "notes.md"
-    notes.write_text("R2 release", encoding="utf-8")
-    calls: list[tuple[str, str, str]] = []
-
-    class RecordingPublisher:
-        public_base_url = "https://downloads.determinflow.com"
-
-        def publish_immutable(self, path: Path, key: str) -> None:
-            calls.append(("immutable", key, path.read_text(errors="ignore")))
-
-        def publish_latest(self, path: Path, key: str) -> None:
-            calls.append(("latest", key, path.read_text(encoding="utf-8")))
-
-    publish_release(
-        assets_dir=assets,
-        version="1.2.3",
-        notes_file=notes,
-        pub_date="2026-08-29T00:00:00Z",
-        publisher=RecordingPublisher(),  # type: ignore[arg-type]
-        revision=revision,
-    )
-
-    assert {key.rsplit("/", 1)[-1] for _, key, _ in calls} >= {
-        "DeterminFlow_1.2.3_aarch64.dmg", "DeterminFlow_1.2.3_aarch64-full.dmg"
-    }
-    assert set(json.loads(calls[-1][2])["platforms"]) == {"windows-x86_64"}
-    assert calls[-1][0:2] == ("latest", "desktop/stable/latest.json")
-    assert all(call[0] == "immutable" for call in calls[:-1])
-    assert json.loads(calls[-1][2])["platforms"]["windows-x86_64"][
-        "url"
-    ].startswith("https://downloads.determinflow.com/desktop/releases/v1.2.3/")
-    prefix = "desktop/releases/v1.2.3" + (f"/rebuilds/{revision}" if revision else "")
-    assert all(key.startswith(prefix + "/") for _, key, _ in calls[:-1])
-    assert f"/{prefix}/" in json.loads(calls[-1][2])["platforms"]["windows-x86_64"]["url"]
-    assert IMMUTABLE_CACHE_CONTROL.endswith("immutable")
-    assert LATEST_CACHE_CONTROL.startswith("no-cache")
-
-
-def test_windows_desktop_executable_must_use_the_gui_subsystem(tmp_path: Path) -> None:
-    def write_pe(path: Path, subsystem: int) -> None:
-        image = bytearray(256)
-        image[:2] = b"MZ"
-        image[0x3C:0x40] = (64).to_bytes(4, "little")
-        image[64:68] = b"PE\x00\x00"
-        optional_header = 64 + 24
-        image[optional_header : optional_header + 2] = (0x20B).to_bytes(2, "little")
-        image[optional_header + 68 : optional_header + 70] = subsystem.to_bytes(
-            2, "little"
-        )
-        path.write_bytes(image)
-
-    executable = tmp_path / "determinflow-desktop.exe"
-    write_pe(executable, subsystem=2)
-    verify_windows_gui_executable(executable)
-
-    write_pe(executable, subsystem=3)
-    with pytest.raises(RuntimeError, match="GUI Subsystem"):
-        verify_windows_gui_executable(executable)
-
-
-def _write_fake_arm64_macho(path: Path, cputype: int = 0x0100000C) -> None:
-    image = bytearray(64)
-    image[:4] = b"\xcf\xfa\xed\xfe"
-    image[4:8] = cputype.to_bytes(4, "little")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(image)
-
-
-def test_macos_overlay_keeps_windows_nsis_and_updater_contract() -> None:
-    windows = json.loads(
-        (REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    macos = json.loads(
-        (REPO_ROOT / "desktop" / "src-tauri" / "tauri.macos.conf.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    package = json.loads(
-        (REPO_ROOT / "desktop" / "package.json").read_text(encoding="utf-8")
-    )
-
-    assert windows["bundle"]["targets"] == ["nsis"]
-    assert windows["bundle"]["createUpdaterArtifacts"] is True
-    assert windows["bundle"]["icon"] == ["icons/icon.ico", "icons/icon.png"]
-    assert "version" not in macos
-    assert "plugins" not in macos
-    assert macos["bundle"]["targets"] == ["app", "dmg"]
-    assert macos["bundle"]["createUpdaterArtifacts"] is False
-    assert macos["bundle"]["icon"] == ["icons/icon.icns"]
-    assert macos["bundle"]["macOS"]["minimumSystemVersion"] == "11.0"
-    assert package["scripts"]["build"] == "tauri build"
-    assert "--config" not in package["scripts"]["build:macos"]
-    assert package["scripts"]["build:macos"] == "python3 scripts/build_macos.py"
-    assert "--no-sign" not in package["scripts"]["build:macos"]
-    assert macos["bundle"]["macOS"]["signingIdentity"] == "-"
-    assert macos["bundle"]["macOS"]["hardenedRuntime"] is False
-    workflow = (
-        REPO_ROOT / ".github" / "workflows" / "desktop-macos.yml"
-    ).read_text(encoding="utf-8")
-    assert "macos-15" in workflow
-    assert "flavor: [core, full]" in workflow
-    assert "--flavor ${{ matrix.flavor }}" in workflow
-    assert "--expected-flavor ${{ matrix.flavor }}" in workflow
-    assert "refresh_official_plugin_lock.py --check" in workflow
-    assert "DeterminFlow-macOS-arm64-${{ matrix.flavor }}-adhoc-candidate" in workflow
-    assert "--verify-macos-load-commands" in workflow
-    assert "--verify-macos-signatures" in workflow
-    assert "codesign --verify --deep --strict" in workflow
-    assert "--forbid-updater-artifacts" in workflow
-    assert "contents: write" not in workflow
-    assert "gh release" not in workflow
-
-
 def test_macos_build_dependencies_are_resolved_for_macos_11_arm64(
     tmp_path: Path,
 ) -> None:
@@ -797,148 +405,280 @@ def test_macos_build_dependencies_are_resolved_for_macos_11_arm64(
     assert install[install.index("--find-links") + 1] == str(wheelhouse)
     assert "pyinstaller==6.21.0" in install
     assert "pytest==9.1.1" in install
+    assert CLAUDE_AGENT_SDK in install
 
 
-def test_macos_icon_is_generated_from_official_brand() -> None:
-    icns = REPO_ROOT / "desktop" / "src-tauri" / "icons" / "icon.icns"
-    generator = (
-        REPO_ROOT / "desktop" / "scripts" / "generate_macos_icon.py"
+def test_backend_smoke_requires_the_single_process_executor() -> None:
+    _assert_single_process({"workflow_executor": {"mode": "inline", "members": []}})
+    with pytest.raises(RuntimeError, match="single-process"):
+        _assert_single_process({"workflow_executor": {"mode": "process", "members": []}})
+    with pytest.raises(RuntimeError, match="workflow_executor"):
+        _assert_single_process({})
+
+
+def test_desktop_backend_bundles_the_claude_agent_sdk_without_collecting_its_program() -> None:
+    spec = (
+        REPO_ROOT / "desktop" / "pyinstaller" / "determinflow-backend.spec"
     ).read_text(encoding="utf-8")
-    renderer = (
-        REPO_ROOT / "desktop" / "scripts" / "render_brand_png.swift"
-    ).read_text(encoding="utf-8")
-    brand = REPO_ROOT / BRAND_SVG_RELATIVE
+    readme = (REPO_ROOT / "desktop" / "README.md").read_text(encoding="utf-8")
 
-    verify_icns(icns)
-    assert brand.is_file()
-    assert "DeterminFlow mark" in brand.read_text(encoding="utf-8")
-    assert "web/public/brand/determinflow-mark.svg" in generator
-    assert "iconutil" in generator
-    assert "NSImage" in renderer
+    assert '    "claude-agent-sdk",' in spec
+    assert 'collect_submodules("claude_agent_sdk")' in spec
+    assert "collect_all" not in spec and "collect_data_files" not in spec
+    assert all(pin in readme for pin in (*PACKAGING_TOOLS, CLAUDE_AGENT_SDK))
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="icon.icns generation requires macOS")
-def test_macos_icon_script_renders_official_brand(tmp_path: Path) -> None:
-    output = tmp_path / "icon.icns"
-    generate_macos_icon(REPO_ROOT, output)
-    verify_icns(output)
+@pytest.mark.parametrize("version", ["3.43.2", "3.50.4", "3.51.2"])
+def test_packaging_refuses_a_python_with_an_unfixed_sqlite(version: str) -> None:
+    with pytest.raises(RuntimeError, match=rf"SQLite {version}.*uv 安装的 Python {build_module.BUILD_PYTHON}"):
+        build_module.check_build_python(version)
 
 
-def test_macos_backend_cleanup_uses_process_group() -> None:
-    backend_source = (
-        REPO_ROOT / "desktop" / "src-tauri" / "src" / "backend.rs"
-    ).read_text(encoding="utf-8")
-
-    assert '#[cfg(target_os = "macos")]' in backend_source
-    assert "process_group(0)" in backend_source
-    assert "fn terminate_macos_process_group" in backend_source
-    assert "libc::kill(-process_group" in backend_source
-    assert "libc::SIGTERM" in backend_source
-    assert "libc::SIGKILL" in backend_source
-    assert 'Command::new("taskkill")' in backend_source
+def test_packaging_accepts_a_python_with_a_fixed_sqlite() -> None:
+    build_module.check_build_python("3.53.1")
 
 
-def test_macos_arm64_executable_rejects_universal_and_intel(
-    tmp_path: Path,
+def test_packaging_requires_the_pinned_claude_agent_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(build_module.metadata, "version", lambda _name: CLAUDE_AGENT_SDK_VERSION)
+    build_module.check_claude_agent_sdk()
+    monkeypatch.setattr(build_module.metadata, "version", lambda _name: "0.0.1")
+    with pytest.raises(RuntimeError, match="claude-agent-sdk 应为 .*实际为 0.0.1"):
+        build_module.check_claude_agent_sdk()
+
+
+def test_packaging_refuses_a_plugin_that_pins_another_dependency_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    executable = tmp_path / "determinflow-desktop"
-    _write_fake_arm64_macho(executable)
-    verify_macos_arm64_executable(executable)
+    monkeypatch.setattr("src.plugin_system.dependencies.metadata.version", lambda _name: CLAUDE_AGENT_SDK_VERSION)
+    requirements = tmp_path / "checkouts" / "cli-agents" / "commit-digest" / "requirements.txt"
+    requirements.parent.mkdir(parents=True)
 
-    _write_fake_arm64_macho(executable, cputype=0x01000007)
-    with pytest.raises(RuntimeError, match="必须是 arm64"):
-        verify_macos_arm64_executable(executable)
+    requirements.write_text(f"{CLAUDE_AGENT_SDK}\n", encoding="utf-8")
+    build_module.check_plugin_requirements(tmp_path)
 
-    executable.write_bytes(b"\xca\xfe\xba\xbe" + b"\x00" * 12)
-    with pytest.raises(RuntimeError, match="不能是 universal"):
-        verify_macos_arm64_executable(executable)
+    requirements.write_text("claude-agent-sdk==0.0.1\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="cli-agents 的要求不一致: claude-agent-sdk==0.0.1"):
+        build_module.check_plugin_requirements(tmp_path)
 
 
-def test_macos_app_and_dmg_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    app = tmp_path / "DeterminFlow.app"
-    executable = app / "Contents" / "MacOS" / "determinflow-desktop"
-    backend = (
-        app / "Contents" / "Resources" / "runtime" / "backend" / "determinflow-backend"
-    )
-    _write_fake_arm64_macho(executable)
-    _write_fake_arm64_macho(backend)
-    plist = {
-        "CFBundleIdentifier": "io.determinflow.desktop",
-        "CFBundleName": "DeterminFlow",
-        "LSMinimumSystemVersion": "11.0",
+def test_backend_verifier_refuses_the_bundled_claude_code_program(tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "_internal" / f"claude_agent_sdk-{CLAUDE_AGENT_SDK_VERSION}.dist-info"
+    with pytest.raises(RuntimeError, match="缺少 claude-agent-sdk 的包信息"):
+        verify_claude_agent_sdk_files(tmp_path)
+
+    (metadata_dir / "licenses").mkdir(parents=True)
+    (metadata_dir / "METADATA").write_text("", encoding="utf-8")
+    (metadata_dir / "licenses" / "LICENSE").write_text("", encoding="utf-8")
+    verify_claude_agent_sdk_files(tmp_path)
+
+    program = tmp_path / "_internal" / "claude_agent_sdk" / "_bundled" / "claude"
+    program.parent.mkdir(parents=True)
+    program.write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="不能分发: .*_bundled/claude"):
+        verify_claude_agent_sdk_files(tmp_path)
+
+
+def test_cli_session_smoke_uses_only_the_stand_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    program = install_fake_cli(tmp_path / "fake cli")
+    version = subprocess.run([str(program), "-v"], check=True, capture_output=True, text=True).stdout
+    assert version.endswith("(Claude Code)\n")
+
+    for name in ("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "DF_CLAUDE_HOME", "DETERMINFLOW_DATA_DIR"):
+        monkeypatch.setenv(name, "user")
+    environment = shell_environment(tmp_path / "backend" / "determinflow-backend", tmp_path / "home")
+    assert "user" not in environment.values()
+    assert environment["HOME"] == environment["USERPROFILE"] == str(tmp_path / "home")
+    assert environment["CLI_AGENT_SESSIONS_ENABLED"] == "true"
+
+
+def test_cli_session_smoke_makes_a_windows_program_of_the_stand_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    class ScriptMaker:
+        """Like the one pip ships: only a script that starts with a Python shebang becomes an .exe."""
+
+        def __init__(self, source: str, target: str) -> None:
+            self.source, self.target = Path(source), Path(target)
+
+        def make(self, name: str) -> None:
+            script = (self.source / name).read_bytes()
+            is_python = re.match(rb"#!.*pythonw?[0-9.]*([ \t].*)?\n", script)
+            (self.target / name).with_suffix(".exe" if is_python else ".py").write_bytes(script)
+
+    scripts = types.ModuleType("pip._vendor.distlib.scripts")
+    scripts.ScriptMaker = ScriptMaker
+    for name in ("pip", "pip._vendor", "pip._vendor.distlib"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, scripts.__name__, scripts)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    program = install_fake_cli(tmp_path / "fake cli")
+
+    assert program.name == "claude.exe"
+    assert program.is_file()
+
+
+def _install_distribution(root: Path, name: str, version: str, files: dict[str, str]) -> Path:
+    info = root / f"{name}-{version}.dist-info"
+    contents = {
+        f"{info.name}/METADATA": f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n",
+        **{path.replace("@", info.name): text for path, text in files.items()},
     }
-    (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(plist))
-    verify_macos_app_bundle(app)
-    calls = []
-    def checked_run(command, **kwargs):
-        assert kwargs["check"] is True
-        calls.append(command)
-    monkeypatch.setattr("desktop.scripts.verify_bundle.subprocess.run", checked_run)
-    verify_macos_app_bundle(app, verify_signatures=True)
-    assert {command[-1] for command in calls} == {str(executable), str(backend), str(app)}
-    assert all(command[:5] == ["codesign", "--verify", "--deep", "--strict", "--verbose=2"] for command in calls)
-    def invalid_signature(command, **kwargs):
-        raise subprocess.CalledProcessError(1, command)
-    monkeypatch.setattr("desktop.scripts.verify_bundle.subprocess.run", invalid_signature)
-    with pytest.raises(subprocess.CalledProcessError):
-        verify_macos_app_bundle(app, verify_signatures=True)
-
-    dmg = tmp_path / "DeterminFlow_1.0.2_aarch64.dmg"
-    dmg.write_bytes(b"dmg" * 400)
-    checksum = verify_macos_dmg(dmg)
-    assert checksum.name.endswith(".dmg.sha256")
-
-    bundled_data = app / "Contents" / "Resources" / "dateutil-zoneinfo.tar.gz"
-    bundled_data.parent.mkdir(parents=True, exist_ok=True)
-    bundled_data.write_bytes(b"runtime data")
-    assert_no_updater_artifacts(tmp_path)
-    updater_dir = tmp_path / "macos"
-    updater_dir.mkdir()
-    (updater_dir / "DeterminFlow.app.tar.gz").write_bytes(b"updater")
-    with pytest.raises(RuntimeError, match="updater artifacts"):
-        assert_no_updater_artifacts(tmp_path)
+    for path, text in contents.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    (info / "RECORD").write_text("".join(f"{path},,\n" for path in contents), encoding="utf-8")
+    return info
 
 
-def test_macos_app_rejects_mismatched_minimum_system_version(tmp_path: Path) -> None:
-    app = tmp_path / "DeterminFlow.app"
-    executable = app / "Contents" / "MacOS" / "determinflow-desktop"
-    backend = (
-        app / "Contents" / "Resources" / "runtime" / "backend" / "determinflow-backend"
-    )
-    _write_fake_arm64_macho(executable)
-    _write_fake_arm64_macho(backend)
-    (app / "Contents" / "Info.plist").write_bytes(
-        plistlib.dumps(
-            {
-                "CFBundleIdentifier": "io.determinflow.desktop",
-                "LSMinimumSystemVersion": "12.0",
-            }
-        )
-    )
-
-    with pytest.raises(RuntimeError, match="最低版本必须是 11.0"):
-        verify_macos_app_bundle(app)
-
-
-def test_desktop_onboarding_capability_allows_only_the_bundled_loopback_ui() -> None:
-    build_script = (REPO_ROOT / "desktop" / "src-tauri" / "build.rs").read_text(
-        encoding="utf-8"
-    )
-    capability = json.loads(
-        (
-            REPO_ROOT
-            / "desktop"
-            / "src-tauri"
-            / "capabilities"
-            / "desktop-onboarding.json"
-        ).read_text(encoding="utf-8")
-    )
-
-    assert '"get_desktop_onboarding_status"' in build_script
-    assert '"set_desktop_onboarding_status"' in build_script
-    assert capability["windows"] == ["main"]
-    assert capability["remote"]["urls"] == ["http://127.0.0.1:*/*"]
-    assert capability["permissions"] == [
-        "allow-get-desktop-onboarding-status",
-        "allow-set-desktop-onboarding-status",
+def test_packaging_carries_license_texts_of_exactly_the_bundled_distributions(tmp_path: Path) -> None:
+    root = tmp_path / "site-packages"
+    _install_distribution(root, "used", "1.0", {"used/__init__.py": "", "@/licenses/LICENSE": "x", "@/NOTICE": "x"})
+    _install_distribution(root, "unused", "1.0", {"unused.py": "", "@/licenses/LICENSE": "x"})
+    vendor = root / "used" / "_vendor"
+    _install_distribution(vendor, "inner", "2.0", {"inner.py": "", "@/COPYING": "x"})
+    _install_distribution(vendor, "idle", "2.0", {"idle.py": "", "@/LICENSE": "x"})
+    unused_metadata = ("unused-1.0.dist-info/METADATA", str(root / "unused-1.0.dist-info" / "METADATA"), "DATA")
+    own_data = ("config/a.json", str(tmp_path / "a.json"), "DATA")
+    collected = [
+        ("used", str(root / "used" / "__init__.py"), "PYMODULE"),
+        ("used._vendor.inner", str(vendor / "inner.py"), "PYMODULE"),
     ]
+
+    datas = build_module.with_distribution_licenses(collected, [own_data, unused_metadata], [str(root)])
+
+    assert datas[0] == own_data
+    assert sorted(Path(name).as_posix() for name, _source, _kind in datas[1:]) == [
+        "used-1.0.dist-info/METADATA",
+        "used-1.0.dist-info/NOTICE",
+        "used-1.0.dist-info/licenses/LICENSE",
+        "used/_vendor/inner-2.0.dist-info/COPYING",
+        "used/_vendor/inner-2.0.dist-info/METADATA",
+    ]
+
+    (root / "stray.py").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="属于哪个 Python 包.*stray"):
+        build_module.with_distribution_licenses([("stray", str(root / "stray.py"), "PYMODULE")], [], [str(root)])
+
+
+def test_backend_verifier_requires_the_license_texts(tmp_path: Path) -> None:
+    internal = tmp_path / "_internal"
+    notices = tmp_path / "THIRD_PARTY_NOTICES.md"
+    notices.write_text(
+        "| 组件 | 版本 | 许可证 | 源码 |\n|---|---|---|---|\n| py.te | 0.8.2 | LGPL-3.0 | <https://example.invalid> |\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="py.te 应为 0.8.2，产物里是 没有许可证全文"):
+        verify_license_texts(tmp_path, notices)
+
+    info = _install_distribution(internal, "py_te", "0.8.1", {"@/licenses/LICENSE": "text"})
+    with pytest.raises(RuntimeError, match="py.te 应为 0.8.2，产物里是 0.8.1"):
+        verify_license_texts(tmp_path, notices)
+
+    (info / "METADATA").write_text("Metadata-Version: 2.4\nName: py_te\nVersion: 0.8.2\n", encoding="utf-8")
+    verify_license_texts(tmp_path, notices)
+
+    # A notice file is not a license text.
+    _install_distribution(internal, "other", "3.0", {"@/licenses/NOTICE": "text"})
+    with pytest.raises(RuntimeError, match="没有许可证全文: other 3.0"):
+        verify_license_texts(tmp_path, notices)
+
+
+def test_backend_verifier_reads_every_dependency_in_the_notices() -> None:
+    from desktop.scripts.verify_backend import _NOTICE_ROW
+
+    text = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    versions = dict(_NOTICE_ROW.findall(text))
+    assert set(versions) == {
+        "certifi", "claude-agent-sdk", "orjson", "pyinstaller", "pyinstaller-hooks-contrib", "pyte", "tqdm",
+    }
+    for pin in (*PACKAGING_TOOLS, CLAUDE_AGENT_SDK):
+        name, version = pin.split("==")
+        assert versions[name] == version
+
+
+def test_supplied_license_texts_match_the_locked_versions() -> None:
+    sources = json.loads((build_module.SUPPLIED_LICENSES / "sources.json").read_text(encoding="utf-8"))
+    locked = dict(
+        line.split("==") for line in (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8").split() if "==" in line
+    )
+    notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+
+    assert set(sources) == {"langchain-core", "langsmith", "pyte"}
+    for name in sources:
+        path = build_module.supplied_license(name, locked[name])
+        assert path is not None and "copyright (" in path.read_text(encoding="utf-8").lower()
+        assert f"`{name}` {locked[name]}" in notices
+    assert build_module.supplied_license("httpx", "1") is None
+    with pytest.raises(RuntimeError, match="langsmith 的版本是 99.0.*重新取 LICENSE"):
+        build_module.supplied_license("langsmith", "99.0")
+
+
+def test_packaging_adds_the_supplied_license_to_the_distribution(tmp_path: Path) -> None:
+    root = tmp_path / "site-packages"
+    sources = json.loads((build_module.SUPPLIED_LICENSES / "sources.json").read_text(encoding="utf-8"))
+    langsmith_version = sources["langsmith"]["version"]
+    pyte_version = sources["pyte"]["version"]
+    _install_distribution(root, "langsmith", langsmith_version, {"langsmith.py": ""})
+    _install_distribution(root, "pyte", pyte_version, {"pyte/__init__.py": "", "@/LICENSE": "lgpl"})
+
+    datas = build_module.with_distribution_licenses(
+        [
+            ("langsmith", str(root / "langsmith.py"), "PYMODULE"),
+            ("pyte/__init__.py", str(root / "pyte" / "__init__.py"), "DATA"),
+        ],
+        [],
+        [str(root)],
+    )
+
+    targets = {Path(name).as_posix(): source for name, source, _kind in datas}
+    assert targets[f"langsmith-{langsmith_version}.dist-info/licenses/LICENSE"] == str(
+        build_module.SUPPLIED_LICENSES / "langsmith" / "LICENSE"
+    )
+    assert targets[f"pyte-{pyte_version}.dist-info/licenses/COPYING.GPL3"] == str(
+        build_module.SUPPLIED_LICENSES / "pyte" / "COPYING.GPL3"
+    )
+    assert f"pyte-{pyte_version}.dist-info/LICENSE" in targets
+
+
+def test_backend_verifier_requires_the_python_license(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="缺少 Python 的许可证全文"):
+        verify_python_license(tmp_path)
+    target = tmp_path / "_internal" / "licenses" / "python" / "LICENSE.txt"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(build_module.python_license_file().read_bytes())
+    with pytest.raises(RuntimeError, match="缺少 Python 静态链接第三方库的许可证全文"):
+        verify_python_license(tmp_path)
+    third_party = target.parent / "THIRD_PARTY_LICENSES.txt"
+    third_party.write_text("OpenSSL only", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="缺少条目"):
+        verify_python_license(tmp_path)
+    third_party.write_bytes(build_module.python_third_party_licenses_file().read_bytes())
+    verify_python_license(tmp_path)
+
+
+def test_backend_verifier_requires_replaceable_lgpl_pyte_and_full_gpl_text(tmp_path: Path) -> None:
+    spec = (REPO_ROOT / "desktop" / "pyinstaller" / "determinflow-backend.spec").read_text(encoding="utf-8")
+    assert 'module_collection_mode={"pyte": "py"}' in spec
+
+    with pytest.raises(RuntimeError, match="未将 LGPL 组件 pyte 作为可替换源文件"):
+        verify_lgpl_pyte_files(tmp_path)
+
+    internal = tmp_path / "_internal"
+    pyte_init = internal / "pyte" / "__init__.py"
+    pyte_init.parent.mkdir(parents=True)
+    pyte_init.write_text("", encoding="utf-8")
+    info = _install_distribution(
+        internal,
+        "pyte",
+        "0.8.2",
+        {"@/LICENSE": "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n"},
+    )
+    with pytest.raises(RuntimeError, match="必须同时包含 LGPL-3.0 与 GNU GPL-3.0 全文"):
+        verify_lgpl_pyte_files(tmp_path)
+
+    (info / "licenses").mkdir()
+    (info / "licenses" / "COPYING.GPL3").write_bytes(
+        (build_module.SUPPLIED_LICENSES / "pyte" / "COPYING.GPL3").read_bytes()
+    )
+    verify_lgpl_pyte_files(tmp_path)

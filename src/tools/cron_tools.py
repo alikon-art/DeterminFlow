@@ -31,7 +31,7 @@ class CronjobArgs(BaseModel):
     name: str | None = Field(default=None, description="任务名称（create 可选，update 可选）")
     schedule: str | None = Field(default=None, description="调度表达式（create/update 可选）。格式: 'once:ISO时间' / 'interval:分钟数' / 'cron:cron表达式'")
     prompt: str | None = Field(default=None, description="任务提示词（create/update 可选）")
-    agent_type: str | None = Field(default=None, description="Agent 类型（create/update 可选，默认 researcher）")
+    agent_type: str | None = Field(default=None, description="Agent 类型（create/update 可选，创建时默认 subagent）")
     silent_on_empty: bool | None = Field(default=None, description="是否启用静默模式（create/update 可选）")
     model_override: str | None = Field(default=None, description="模型覆盖（create/update 可选）")
     max_turns: int | None = Field(default=None, description="最大轮次（create/update 可选）")
@@ -124,7 +124,10 @@ def _find_job(jobs: list[CronJob], job_id: str) -> CronJob | None:
 # 单独的 action 处理函数
 # ---------------------------------------------------------------------------
 
-async def _action_status(scheduler: Any, _job_mgr: Any, _kwargs: dict) -> str:
+async def _action_status(scheduler: Any, job_mgr: Any, _kwargs: dict) -> str:
+    if scheduler is None:
+        from src.cron.scheduler import stopped_scheduler_status
+        return _ok(stopped_scheduler_status(job_mgr))
     status = scheduler.get_status()
     return _ok(status)
 
@@ -180,7 +183,7 @@ async def _action_create(_scheduler: Any, job_mgr: Any, kwargs: dict) -> str:
         prompt=prompt,
         schedule=sched,
         enabled=True,
-        agent_type=kwargs.get("agent_type") or "researcher",
+        agent_type=kwargs.get("agent_type") or "subagent",
         silent_on_empty=kwargs.get("silent_on_empty") if kwargs.get("silent_on_empty") is not None else True,
         model_override=kwargs.get("model_override"),
         max_turns=kwargs.get("max_turns") or 50,
@@ -263,8 +266,17 @@ async def _action_run(scheduler: Any, job_mgr: Any, kwargs: dict) -> str:
     target = _find_job(jobs, kwargs["job_id"])
     if target is None:
         return _fail(f"未找到任务 {kwargs['job_id']}")
-    await scheduler.run_job_now(target)
+    if scheduler is None:
+        from src.cron.scheduler import trigger_job_now
+        session_mgr = kwargs["session_manager"]
+        history_session_id = await trigger_job_now(session_mgr, job_mgr, target)
+    else:
+        session_mgr = scheduler._session_mgr
+        history_session_id = await scheduler.run_job_now(target)
     job_mgr.save_jobs(jobs)
+    if history_session_id:
+        from src.cron.checkpoint_history import settle_cron_history
+        await settle_cron_history(session_mgr, history_session_id)
     return _ok({"message": f"任务 {kwargs['job_id']} 已触发执行"})
 
 
@@ -301,14 +313,15 @@ def create_cronjob_tool(
 ) -> StructuredTool:
     """创建 cronjob 工具。
 
-    通过 session_manager 获取 _cron_scheduler 和 _cron_job_manager。
+    通过 session_manager 获取 cron_job_manager。调度器关闭时 cron_scheduler 为空，
+    定义和历史仍可读写，手动运行不依赖后台循环。
     """
 
     def _get_deps() -> tuple | None:
-        """从 session_manager 获取调度器和 job 管理器"""
+        """从 session_manager 获取调度器和 job 管理器。调度器可以不存在。"""
         scheduler = session_manager.cron_scheduler
         job_mgr = session_manager.cron_job_manager
-        if scheduler is None or job_mgr is None:
+        if job_mgr is None:
             return None
         return scheduler, job_mgr
 
@@ -326,8 +339,19 @@ def create_cronjob_tool(
                 f"未知操作: {action}。支持: {', '.join(_ACTION_HANDLERS)}"
             )
 
+        if action in ("create", "update") and kwargs.get("agent_type") is not None:
+            from src.agent.definition import unknown_agent_type_error
+
+            error = unknown_agent_type_error(kwargs["agent_type"])
+            if error:
+                return _fail(error)
+
+        call_kwargs = kwargs
+        if scheduler is None:
+            call_kwargs = {**kwargs, "session_manager": session_manager}
+
         try:
-            return await handler(scheduler, job_mgr, kwargs)
+            return await handler(scheduler, job_mgr, call_kwargs)
         except Exception:
             logger.exception("cronjob 工具异常")
             return _fail("操作失败（详见服务日志）")

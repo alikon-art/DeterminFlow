@@ -15,8 +15,8 @@ from src.core.llm_client import (
     ModelCredentialNotConfiguredError,
     create_llm,
 )
+from src.core.model_configuration import validate_model_configuration
 from src.core.model_manager import get_model_manager
-
 
 logger = logging.getLogger(__name__)
 
@@ -232,21 +232,61 @@ def _sanitized_provider_error(error: Exception) -> ModelProbeError:
     )
 
 
+async def _probe_cli_agent_model(model: str, registry) -> dict[str, Any] | None:
+    """按注册表做本机健康探测，不发起推理。"""
+    from src.cli_agent.launch import CliRuntimeUnavailable
+    from src.cli_agent.session_factory import resolve_cli_target
+    from src.session_runtime.errors import RuntimeUnavailableError
+    from src.session_runtime.features import cli_environment_reason
+    from src.session_runtime.model_resolution import ModelRuntimeConfigurationError, RUNTIME_NATIVE, resolve_runtime_kind
+    from src.session_runtime.registry import get_session_runtime_registry
+
+    try:
+        kind = resolve_runtime_kind(model)
+    except ModelRuntimeConfigurationError as error:
+        raise ModelProbeError("invalid_model_configuration", str(error), 422) from error
+    if kind == RUNTIME_NATIVE:
+        return None
+    reason = cli_environment_reason()
+    if reason:
+        raise ModelProbeError("cli_runtime_not_eligible", reason, 422)
+    registry = registry or get_session_runtime_registry()
+    try:
+        entry, provider, model_name = resolve_cli_target(model, kind, registry)
+        return await entry.declaration.execution.probe(provider, model_name)
+    except (CliRuntimeUnavailable, RuntimeUnavailableError) as error:
+        raise ModelProbeError("cli_unavailable", str(error), 422) from error
+
+
 async def probe_configured_model(
     model: str,
     *,
+    model_params: dict[str, Any] | None = None,
     timeout_seconds: float = PROBE_TIMEOUT_SECONDS,
+    runtime_registry=None,
 ) -> dict[str, Any]:
-    """Run exactly one minimal inference against a configured model."""
+    """Probe explicit parameters, or preserve the legacy minimal connectivity probe."""
     model = _validate_model_reference(model)
+    cli_probe = await _probe_cli_agent_model(model, runtime_registry)
+    if cli_probe is not None:
+        return cli_probe
+    configuration = None
     try:
-        model_params = _probe_model_params(model)
+        if model_params is None:
+            params = _probe_model_params(model)
+            limits = {"max_tokens": PROBE_MAX_OUTPUT_TOKENS}
+        else:
+            configuration = validate_model_configuration(model, model_params)
+            params = configuration["model_params"]
+            # Keep configured generation limits: a 32-token override can reject
+            # valid thinking budgets or truncate every reasoning-only response.
+            limits = {}
         llm = create_llm(
             model_override=model,
             streaming=False,
-            model_params=model_params,
+            model_params=params,
             provider_retries_enabled=False,
-            max_tokens=PROBE_MAX_OUTPUT_TOKENS,
+            **limits,
             timeout=timeout_seconds,
         )
     except ModelCredentialNotConfiguredError as error:
@@ -271,7 +311,10 @@ async def probe_configured_model(
     started_at = perf_counter()
     try:
         output = await asyncio.wait_for(
-            llm.ainvoke(PROBE_PROMPT),
+            llm.ainvoke(
+                'Reply with exactly {"ok":true}, a JSON object.'
+                if configuration else PROBE_PROMPT
+            ),
             timeout=timeout_seconds,
         )
     except Exception as error:
@@ -290,10 +333,20 @@ async def probe_configured_model(
             "供应商返回了空的最终文本",
             502,
         )
+    if configuration:
+        try:
+            current = validate_model_configuration(model, params)
+        except ValueError:
+            current = {}
+        if current.get("fingerprint") != configuration["fingerprint"]:
+            raise ModelProbeError(
+                "configuration_changed", "检测期间模型配置已变化，请重新检测", 409
+            )
     return {
         "ok": True,
         "model": model,
         "content": content,
         "latency_ms": latency_ms,
         "usage": _extract_usage(output),
+        **(configuration or {}),
     }

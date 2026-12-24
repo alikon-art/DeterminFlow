@@ -370,16 +370,16 @@ class SkillLoader:
         # 不能以连字符开头或结尾，不能有连续连字符
         if not (1 <= len(name) <= 64):
             return False
-
+        
         if not re.match(r'^[a-z0-9-]+$', name):
             return False
-
+        
         if name.startswith('-') or name.endswith('-'):
             return False
-
+        
         if '--' in name:
             return False
-
+        
         return True
 
     def save_skill(self, skill: Skill) -> bool:
@@ -616,7 +616,7 @@ class SkillLoader:
 - 避免在循环中重复计算
 - 使用内置函数和标准库（通常更快）""",
                 "category": "coding",
-                "agent_types": ["main", "coder"],
+                "agent_types": ["main", "subagent"],
                 "priority": 70,
                 "tags": ["python", "coding", "best-practices"],
             },
@@ -646,12 +646,12 @@ class SkillLoader:
 - 标注信息来源和可信度
 - 突出关键发现和行动建议""",
                 "category": "research",
-                "agent_types": ["main", "researcher", "default"],
+                "agent_types": ["main", "subagent"],
                 "priority": 60,
                 "tags": ["research", "methodology"],
             },
         ]
-
+        
         for example in examples:
             skill = Skill(
                 id=example["id"],
@@ -668,5 +668,5 @@ class SkillLoader:
                 author="system",
             )
             self.save_skill(skill)
-
+        
         logger.info(f"已创建 {len(examples)} 个示例 skills")

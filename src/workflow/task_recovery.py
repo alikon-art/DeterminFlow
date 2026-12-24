@@ -11,6 +11,10 @@ from typing import TYPE_CHECKING, Any
 
 from .definition import WorkflowDef, WorkflowTask, _now_iso
 from .active_task_index import ACTIVE_TASK_STATUSES
+from .checkpoint_recovery import (
+    WorkflowCheckpointRecoveryMixin, checkpoint_state, RESUME_REQUIRED,
+    running_agent_owns_checkpoint, state_owns_checkpoint,
+)
 from .failure_policy import (
     AUTO_RETRY_TRIGGER,
     MANUAL_RETRY_TRIGGER,
@@ -77,7 +81,7 @@ def _control_error(
     }
 
 
-class WorkflowTaskRecoveryMixin:
+class WorkflowTaskRecoveryMixin(WorkflowCheckpointRecoveryMixin):
     """由 ``WorkflowManager`` 复用的通用节点失败恢复状态机。"""
 
     def _init_task_recovery(self) -> None:
@@ -207,7 +211,6 @@ class WorkflowTaskRecoveryMixin:
 
             task.status = "resume_pending"
             task.current_node_id = None
-            task.run_id = None
             task.completed_at = None
             self._save_task(task)
 
@@ -348,8 +351,21 @@ class WorkflowTaskRecoveryMixin:
 
             self._cancel_retry_timer(task_id)
             state = task.node_states[node_id]
+            if await checkpoint_state(state):
+                return _control_error(
+                    error="checkpoint_resume_required", message=RESUME_REQUIRED,
+                    workflow_id=workflow_id, task_id=task_id, node_id=node_id,
+                )
             if state.status == "retry_waiting":
                 state = replace(state, status="failed")
+            if str(state.error or "").startswith("input_not_received:"):
+                # Startup kept this subtree's snapshots intact. Only this
+                # explicit retry may prepare lost approval waiters for reissue.
+                state = await self._recover_interrupted_child_states(
+                    state,
+                    completed_at=_now_iso(),
+                    release_unreceived_preparation=True,
+                )
             task.node_states[node_id] = prepare_node_retry(
                 state,
                 trigger=MANUAL_RETRY_TRIGGER,
@@ -427,7 +443,6 @@ class WorkflowTaskRecoveryMixin:
         # 仍能识别并继续这次恢复意图。
         task.status = "resume_pending"
         task.current_node_id = None
-        task.run_id = None
         task.completed_at = None
 
     def _task_definition(self, task: WorkflowTask) -> WorkflowDef:
@@ -471,6 +486,7 @@ class WorkflowTaskRecoveryMixin:
             state,
             status="pending",
             session_id=state.session_id if preserve_result else "",
+            checkpoint_turn_id=state.checkpoint_turn_id if preserve_result else None,
             started_at=None,
             completed_at=None,
             summary=state.summary if preserve_result else "",
@@ -498,18 +514,47 @@ class WorkflowTaskRecoveryMixin:
         )
 
     @classmethod
-    def _recover_interrupted_child_states(
+    def _contains_owner_resume_wait(
+        cls,
+        state: "NodeExecutionState",
+    ) -> bool:
+        """返回该失败状态是否在等待显式 owner 恢复。
+
+        条件是错误文本以 ``checkpoint_resume_required`` 开头，并且该状态自己持有检查点引用。
+        子状态满足同一条件时，父状态也返回真。已完成子节点保留的引用留在原处。
+        """
+        if (
+            state.status == "failed"
+            and str(state.error or "").startswith("checkpoint_resume_required:")
+            and state_owns_checkpoint(state)
+        ):
+            return True
+        return any(
+            cls._contains_owner_resume_wait(child)
+            for child in state.child_states.values()
+        )
+
+    @classmethod
+    async def _recover_interrupted_child_states(
         cls,
         state: "NodeExecutionState",
         *,
         completed_at: str,
+        release_unreceived_preparation: bool = False,
     ) -> "NodeExecutionState":
         """后序收尾嵌套子流程中因进程退出而悬空的子节点。"""
+        if (not release_unreceived_preparation and state.status == "failed"
+                and str(state.error or "").startswith("input_not_received:")):
+            # No waiter is active after restart. Preserve the failed subtree
+            # until its owner explicitly retries, rather than rewriting a
+            # sibling approval that cannot run during this startup recovery.
+            return state
         recovered_children: dict[str, "NodeExecutionState"] = {}
         for child_id, child_state in state.child_states.items():
-            recovered = cls._recover_interrupted_child_states(
+            recovered = await cls._recover_interrupted_child_states(
                 child_state,
                 completed_at=completed_at,
+                release_unreceived_preparation=release_unreceived_preparation,
             )
             descendant_reissue = any(
                 cls._contains_recovery_reissue(child)
@@ -530,12 +575,21 @@ class WorkflowTaskRecoveryMixin:
                     recovered,
                     completed_at=completed_at,
                 )
+                # 本子状态仍是 running，并且自己持有检查点引用时，写成显式 owner 恢复。
+                # 原生图已经结束时也写成这个结果。兄弟审批的重签留在审批子状态上。
+                owns_checkpoint = state_owns_checkpoint(recovered)
+                if (
+                    await checkpoint_state(recovered)
+                    or owns_checkpoint
+                    or cls._contains_owner_resume_wait(closed)
+                ):
+                    closed = replace(closed, error=RESUME_REQUIRED)
                 recovered = (
                     cls._prepare_recovery_reissue(
                         closed,
                         preserve_result=False,
                     )
-                    if descendant_reissue
+                    if descendant_reissue and not cls._contains_owner_resume_wait(closed)
                     else closed
                 )
             recovered_children[child_id] = recovered
@@ -543,7 +597,7 @@ class WorkflowTaskRecoveryMixin:
             return state
         return replace(state, child_states=recovered_children)
 
-    def _recover_waiting_approval_nodes(
+    async def _recover_waiting_approval_nodes(
         self,
         task: WorkflowTask,
         definition: WorkflowDef,
@@ -553,7 +607,7 @@ class WorkflowTaskRecoveryMixin:
         now = _now_iso()
         nodes = {node.id: node for node in definition.nodes}
         for node_id, state in list(task.node_states.items()):
-            state = self._recover_interrupted_child_states(
+            state = await self._recover_interrupted_child_states(
                 state,
                 completed_at=now,
             )
@@ -578,7 +632,7 @@ class WorkflowTaskRecoveryMixin:
             recovered.append(node_id)
         return recovered
 
-    def _recover_interrupted_nodes(
+    async def _recover_interrupted_nodes(
         self,
         task: WorkflowTask,
         definition: WorkflowDef,
@@ -587,7 +641,7 @@ class WorkflowTaskRecoveryMixin:
         nodes = {node.id: node for node in definition.nodes}
         now = _now_iso()
         for node_id, state in list(task.node_states.items()):
-            state = self._recover_interrupted_child_states(
+            state = await self._recover_interrupted_child_states(
                 state,
                 completed_at=now,
             )
@@ -595,6 +649,23 @@ class WorkflowTaskRecoveryMixin:
             if state.status != "running":
                 continue
             failed = self._interrupted_state(state, completed_at=now)
+            if await checkpoint_state(state):
+                task.node_states[node_id] = replace(failed, error=RESUME_REQUIRED)
+                recovered.append(node_id)
+                continue
+            # 启动恢复时，这个 running Agent 自己已有检查点引用，就保持等待显式 owner 恢复。
+            # 不读取 child_states，因此已完成的 writer 兄弟不会挡住审批恢复。
+            node = nodes.get(node_id)
+            if running_agent_owns_checkpoint(node, state):
+                task.node_states[node_id] = replace(failed, error=RESUME_REQUIRED)
+                recovered.append(node_id)
+                continue
+            # 嵌套子状态里仍有待显式恢复的 Agent 时，父级写成 checkpoint_resume_required。
+            # 兄弟审批的重签结果留在子状态里，显式 owner 恢复后再继续。
+            if self._contains_owner_resume_wait(failed):
+                task.node_states[node_id] = replace(failed, error=RESUME_REQUIRED)
+                recovered.append(node_id)
+                continue
             if any(
                 self._contains_recovery_reissue(child)
                 for child in failed.child_states.values()
@@ -605,7 +676,6 @@ class WorkflowTaskRecoveryMixin:
                 )
                 recovered.append(node_id)
                 continue
-            node = nodes.get(node_id)
             if node is not None and can_auto_retry(node, failed):
                 interval = max(0, node.auto_retry_interval_seconds)
                 due_at = (_utc_now() + timedelta(seconds=interval)).isoformat()
@@ -648,6 +718,8 @@ class WorkflowTaskRecoveryMixin:
                         summary["errors"] += 1
                     continue
                 if task.status not in ACTIVE_TASK_STATUSES:
+                    from src.agent.checkpoint_turns import acknowledge_workflow_results
+                    await acknowledge_workflow_results(self._session_manager, task.to_dict())
                     self._active_task_index.remove(
                         ref.workflow_id, ref.task_id,
                     )
@@ -661,7 +733,8 @@ class WorkflowTaskRecoveryMixin:
                     continue
                 summary["scanned"] += 1
                 action = await self._recover_task(task)
-                summary[action] += 1
+                if action is not None:
+                    summary[action] += 1
             except Exception:
                 summary["errors"] += 1
                 logger.exception(
@@ -671,14 +744,26 @@ class WorkflowTaskRecoveryMixin:
                 )
         return summary
 
-    async def _recover_task(self, task: WorkflowTask) -> str:
+    async def _recover_task(self, task: WorkflowTask) -> str | None:
         async with self._task_control_lock(task.task_id):
+            # A replay can reach this lock after the first recovery launched
+            # a local runner. Its running state belongs to the live attempt.
+            runner = self._running_tasks.get(task.task_id)
+            if runner is not None and not runner.done():
+                return None
             current = self._load_task(task.workflow_id, task.task_id)
-            if current is None or current.status not in _RECOVERABLE_TASK_STATUSES:
-                return "failed"
+            if (
+                current is None
+                or current.status not in _RECOVERABLE_TASK_STATUSES
+                or current.executor_id != task.executor_id
+                or current.executor_epoch != task.executor_epoch
+            ):
+                return None
+            from .input_receipt_recovery import reject_unreceived_preparation
+            await reject_unreceived_preparation(self, current)
             definition = self._task_definition(current)
-            interrupted = self._recover_interrupted_nodes(current, definition)
-            reissued_approvals = self._recover_waiting_approval_nodes(
+            interrupted = await self._recover_interrupted_nodes(current, definition)
+            reissued_approvals = await self._recover_waiting_approval_nodes(
                 current,
                 definition,
             )

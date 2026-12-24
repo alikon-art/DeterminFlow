@@ -1,12 +1,16 @@
-"""Real process/4 distribution and focused member-recovery scenarios."""
+"""Phase 2 real-scenario tests for a two-member WorkflowExecutorPool."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
 import json
+import os
+import signal
 import sys
 from pathlib import Path
+
+import pytest
 
 
 def _load_harness():
@@ -78,6 +82,20 @@ def _read_pid_lines(path: Path) -> list[int]:
     ]
 
 
+async def _control_when_released(control, *arguments):
+    # The failed status is visible before the owning Executor releases the
+    # Task, and controls are refused as busy during that short window.
+    deadline = asyncio.get_running_loop().time() + TASK_WAIT_TIMEOUT
+    while True:
+        result = await control(*arguments)
+        if (
+            result.get("error") != "node_control_conflict"
+            or asyncio.get_running_loop().time() >= deadline
+        ):
+            return result
+        await asyncio.sleep(_harness.WAIT_INTERVAL)
+
+
 def _install_reject_workflow(manager, runtime, workflow_id: str) -> None:
     created = manager.create_workflow({
         "workflow_id": workflow_id,
@@ -127,7 +145,11 @@ def _install_reject_workflow(manager, runtime, workflow_id: str) -> None:
     )
 
 
-def test_real_default_pool_distributes_twenty_tasks_and_keeps_sticky_binding(
+# Starts two real Executors and verifies concurrent script processes and
+# persisted bindings.
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix socket and process-group scenario")
+def test_real_pool_distributes_script_tasks_and_keeps_sticky_binding(
     tmp_path, monkeypatch,
 ):
     runtime = isolate_executor_runtime(tmp_path, monkeypatch)
@@ -137,8 +159,8 @@ def test_real_default_pool_distributes_twenty_tasks_and_keeps_sticky_binding(
         tracker = ProcessTracker()
         leftover = []
         try:
-            pool = await start_real_pool(runtime, executor_count=4)
-            member_pids = assert_distinct_member_pids(pool, expected_count=4)
+            pool = await start_real_pool(runtime)
+            member_pids = assert_distinct_member_pids(pool)
             tracker.add_pool(pool)
             identities = _identities(pool)
 
@@ -152,14 +174,35 @@ def test_real_default_pool_distributes_twenty_tasks_and_keeps_sticky_binding(
                 script_name="quick",
                 source=QUICK_SCRIPT,
             )
+            # Two complete round-robin cycles exercise repeat assignment and
+            # sticky ownership. Load/CPU behavior has its own benchmark tests.
             task_ids = [
-                manager.create_task(workflow_id)["task_id"] for _ in range(20)
+                manager.create_task(workflow_id)["task_id"] for _ in range(4)
             ]
             started_results = await asyncio.gather(*(
                 manager.run_task(workflow_id, task_id) for task_id in task_ids
             ))
             for started in started_results:
                 assert started.get("success") is True, started
+
+            await wait_until(
+                lambda: all(
+                    (runtime.hold_dir / task_id / "ready").is_file()
+                    for task_id in task_ids
+                ),
+                timeout=TASK_WAIT_TIMEOUT,
+                message="all distribution scripts to overlap before release",
+            )
+            script_pids = [
+                read_int_file(runtime.hold_dir / task_id / "ready")
+                for task_id in task_ids
+            ]
+            assert None not in script_pids
+            assert len(set(script_pids)) == len(task_ids)
+            assert all(process_alive(pid) for pid in script_pids)
+            for pid in script_pids:
+                tracker.add_pid(pid)
+            _harness.release_hold(runtime)
 
             def task_completed(task_id: str) -> bool:
                 task = manager._load_task(workflow_id, task_id)
@@ -180,7 +223,8 @@ def test_real_default_pool_distributes_twenty_tasks_and_keeps_sticky_binding(
                 executor_id: assigned_ids.count(executor_id)
                 for executor_id in set(assigned_ids)
             } == {
-                f"workflow-executor-{index}": 5 for index in range(4)
+                "workflow-executor-0": 2,
+                "workflow-executor-1": 2,
             }
             for task in persisted:
                 identity = identities[task.executor_id]
@@ -223,6 +267,8 @@ def test_real_default_pool_distributes_twenty_tasks_and_keeps_sticky_binding(
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix socket and process-group scenario")
 def test_real_pool_routes_retry_and_skip_to_original_executor(
     tmp_path, monkeypatch,
 ):
@@ -261,8 +307,8 @@ def test_real_pool_routes_retry_and_skip_to_original_executor(
             binding = (initial.executor_id, initial.executor_epoch)
             first_attempt = initial.node_states["fail"].attempt_count
 
-            retried = await manager.retry_node(
-                workflow_id, task_id, "fail", first_attempt,
+            retried = await _control_when_released(
+                manager.retry_node, workflow_id, task_id, "fail", first_attempt,
             )
             assert retried.get("success") is True, retried
             await wait_until(
@@ -278,8 +324,8 @@ def test_real_pool_routes_retry_and_skip_to_original_executor(
             assert (after_retry.executor_id, after_retry.executor_epoch) == binding
             second_attempt = after_retry.node_states["fail"].attempt_count
 
-            skipped = await manager.skip_node(
-                workflow_id, task_id, "fail", second_attempt,
+            skipped = await _control_when_released(
+                manager.skip_node, workflow_id, task_id, "fail", second_attempt,
             )
             assert skipped.get("success") is True, skipped
             await wait_until(
@@ -308,6 +354,8 @@ def test_real_pool_routes_retry_and_skip_to_original_executor(
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix socket and process-group scenario")
 def test_real_pool_reject_upstream_retries_inside_original_executor(
     tmp_path, monkeypatch,
 ):
@@ -358,6 +406,10 @@ def test_real_pool_reject_upstream_retries_inside_original_executor(
     asyncio.run(scenario())
 
 
+# Two real members, a replacement process and live descendant trees prove
+# isolated recovery.
+@pytest.mark.slow
+@pytest.mark.skipif(os.name == "nt", reason="Unix SIGKILL and process-group scenario")
 def test_real_pool_sigkill_recovers_only_victim_and_reaps_old_script_tree(
     tmp_path, monkeypatch,
 ):
@@ -455,7 +507,7 @@ def test_real_pool_sigkill_recovers_only_victim_and_reaps_old_script_tree(
             tracker.add_pid(sibling_script_pid)
             tracker.add_pid(sibling_child_pid)
 
-            _harness.force_kill_pid(original_pids["workflow-executor-0"])
+            os.kill(original_pids["workflow-executor-0"], signal.SIGKILL)
             await wait_until(
                 lambda: (
                     pool.member_pids.get("workflow-executor-0")
@@ -483,6 +535,9 @@ def test_real_pool_sigkill_recovers_only_victim_and_reaps_old_script_tree(
                 _identities(pool)["workflow-executor-1"].epoch
                 == original_identities["workflow-executor-1"].epoch
             )
+            for identity in pool.identities:
+                pong = await pool.client_for(identity.executor_id).call("ping")
+                assert pong["pid"] == pool.member_pids[identity.executor_id]
             sibling_after_kill = manager._load_task(
                 workflow_id, sibling_task.task_id,
             )

@@ -66,6 +66,8 @@ def create_complete_task_tool(
                               artifact_path: str = "", error: str = "") -> str:
         ctx = get_session_context()
         session_id = ctx.get("session_id", "")
+        if not session_id:
+            return json.dumps({"success": False, "code": "session_required", "message": "缺少调用方会话"}, ensure_ascii=False)
         parent_id = ctx.get("parent_id", "")
         on_complete = ctx.get("on_node_complete")
 
@@ -98,7 +100,7 @@ def create_complete_task_tool(
         name="complete_task",
         description=(
             "完成任务后上报结果。自动判断上下文（对话/工作流）并路由到正确目标。\n"
-            "- summary: 一句话结论（如 coder 说明改了什么文件、researcher 说明核心发现）\n"
+            "- summary: 一句话结论（如实现任务说明改动、调研任务说明核心发现）\n"
             "- artifact_path: 产出较长时先写到 workspace 文件再填此字段；产出简短可省略\n"
             "- 完成后必须调用此工具，不要只输出文本了事"
         ),
@@ -115,13 +117,11 @@ def create_send_message_tool(
 
     async def _send_message(session_id: str, content: str) -> str:
         ctx = get_session_context()
-        _from = ctx.get("session_id", "")
-        if not _from:
-            main = session_manager.get_main_session()
-            if main:
-                _from = main.session_id
+        from_session_id = ctx.get("session_id")
+        if not from_session_id:
+            return json.dumps({"success": False, "code": "session_required", "message": "缺少调用方会话"}, ensure_ascii=False)
         result = await session_manager.route_message(
-            from_session_id=_from,
+            from_session_id=from_session_id,
             to_session_id=session_id,
             content=content,
         )
@@ -176,24 +176,18 @@ def create_complete_node_task_tool(
 class RejectUpstreamArgs(BaseModel):
     """reject_upstream 工具参数"""
     reason: str = Field(description="拒绝原因，详细说明上游产出为什么不达标")
-    target_node_id: str = Field(
-        default="",
-        description="要拒绝的上游节点ID（可选，默认为直接上游节点）"
-    )
 
 
 def create_reject_upstream_tool(
     session_manager: "SessionManager",
 ) -> StructuredTool:
-    """创建 reject_upstream 工具 — 将输出校验失败归属到目标上游节点。
+    """创建 reject_upstream 工具，只能打回当前分支紧邻的前一个节点。
 
     调用此工具后：
-    1. 目标上游节点的当前 attempt 被标记为 failed
-    2. 引擎只按该节点的失败策略决定自动重试、跳过或终止
-    3. 自动重试会创建新的正式 attempt 和新的 Agent Session
+    前一个 Agent 优先按节点预算在原 Session 修正；耗尽后才进入失败策略。
     """
 
-    async def _reject_upstream(reason: str, target_node_id: str = "") -> str:
+    async def _reject_upstream(reason: str) -> str:
         ctx = get_session_context()
         session_id = ctx.get("session_id", "")
         on_reject = ctx.get("on_reject_upstream")
@@ -201,7 +195,7 @@ def create_reject_upstream_tool(
         result = {"success": True, "session_id": session_id}
 
         if on_reject:
-            reject_result = on_reject(session_id, reason, target_node_id)
+            reject_result = on_reject(session_id, reason)
             if isinstance(reject_result, dict):
                 result.update(reject_result)
             else:
@@ -215,11 +209,11 @@ def create_reject_upstream_tool(
     return StructuredTool(
         name="reject_upstream",
         description=(
-            "拒绝上游节点的产出并要求其重新执行。"
+            "拒绝当前分支紧邻前一个节点的产出并要求修正，不能指定其他目标。"
             "当你认为上游节点的产出不达标、质量有问题或需要改进时，调用此工具。"
             "调用时必须提供详细的拒绝原因，帮助上游节点理解问题所在。"
             "拒绝后，上游节点将收到你的反馈并重新执行任务。"
-            "注意：每个节点有最大拒绝次数限制，超过限制后将无法继续拒绝。"
+            "修正次数由前一个 Agent 节点配置，耗尽后按该节点的失败策略处理。"
         ),
         args_schema=RejectUpstreamArgs,
         func=_sync_stub,

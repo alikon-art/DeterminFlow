@@ -106,8 +106,8 @@ def test_real_graph_validation_feedback_allows_corrected_retry_and_matches_strea
         ("invalid", "failed"), ("corrected", "completed"),
     ]
     error = json.loads(ends[0]["result"])["error"]
-    assert error["code"] == "tool_arguments_invalid"
-    assert error["fields"] == [{"field": "limit", "rule": "int_type"}]
+    assert (error["code"], error["reason"], error["retry"]) == ("invalid_argument", "arguments_invalid", "fix_arguments")
+    assert error["fix"]["fields"] == [{"name": "limit", "problem": "invalid_type", "expected": "整数"}]
     assert "private-invalid-value" not in ends[0]["result"]
     deltas = [event for event in events if event["type"] == "tool_call_delta"]
     assert [event["id"] for event in deltas] == ["invalid", "corrected"]
@@ -128,7 +128,7 @@ def test_repeated_invalid_batch_gets_a_final_answer_without_more_tools():
     ends = [event for event in events if event["type"] == "tool_end"]
     assert [event["run_id"] for event in ends] == ["first", "repeat"]
     assert all(event["status"] == "failed" for event in ends)
-    assert json.loads(ends[-1]["result"])["error"]["code"] == "tool_arguments_repeated"
+    assert json.loads(ends[-1]["result"])["error"]["reason"] == "repeated_invalid_call"
     assert "未完成" in session.get_last_assistant_message()
     assert session.record[-1]["type"] == "assistant"
     assert len([entry for entry in session.record if entry["type"] == "tool"]) == 2
@@ -153,7 +153,7 @@ def test_mixed_batch_blocks_only_repeated_invalid_call_and_keeps_successful_resu
     assert model.offered_tools == [True, True, True, True]
     ends = {e["run_id"]: e for e in events if e["type"] == "tool_end"}
     assert set(ends) == {"first", "repeat", "new-a", "new-b", "corrected"}
-    assert json.loads(ends["repeat"]["result"])["error"]["code"] == "tool_arguments_repeated"
+    assert json.loads(ends["repeat"]["result"])["error"]["reason"] == "repeated_invalid_call"
     assert all(ends[call_id]["status"] == "completed" for call_id in ("new-a", "new-b", "corrected"))
     # The model can synthesize every successful result, with complete call/result pairs.
     results = [m for m in model.received_messages[-1] if isinstance(m, ToolMessage)]
@@ -170,7 +170,7 @@ def test_noncompliant_call_after_all_repeated_batch_still_terminates():
     assert model.position == 3
     ends = [e for e in events if e["type"] == "tool_end"]
     assert len(ends) == 3
-    assert json.loads(ends[-1]["result"])["error"]["code"] != "tool_arguments_repeated"
+    assert json.loads(ends[-1]["result"])["error"]["reason"] != "repeated_invalid_call"
     assert session.record[-1]["type"] == "assistant"
 
 
@@ -181,7 +181,7 @@ def test_last_round_does_not_offer_tools_and_settles_noncompliant_model_call():
     ends = [event for event in events if event["type"] == "tool_end"]
     assert len(ends) == 1
     assert ends[0]["run_id"] == "exhausted"
-    assert json.loads(ends[0]["result"])["error"]["code"] == "tool_round_limit"
+    assert json.loads(ends[0]["result"])["error"]["reason"] == "tool_round_limit"
     assert "未执行" in session.get_last_assistant_message()
 
 
@@ -220,12 +220,14 @@ def test_business_error_is_not_treated_as_repeated_invalid_arguments():
 
 def test_repeat_detection_preserves_types_and_resets_at_new_user_turn():
     invalid = ToolMessage(
-        content='{"ok":false,"error":{"code":"tool_arguments_invalid"}}',
+        content='{"ok":false,"error":{"code":"invalid_argument","reason":"arguments_invalid"}}',
         tool_call_id="old", status="error",
     )
     messages = [HumanMessage(content="query"), request("old", True), invalid]
     assert not repeats_invalid_call(messages, request("fixed", 1).tool_calls)
     assert repeats_invalid_call(messages, request("same", True).tool_calls)
+    legacy = invalid.model_copy(update={"content": '{"ok":false,"error":{"code":"tool_arguments_invalid"}}'})
+    assert not repeats_invalid_call([HumanMessage(content="query"), request("old", True), legacy], request("same", True).tool_calls)
     assert not repeats_invalid_call([*messages, HumanMessage(content="retry")], request("new", True).tool_calls)
 
 
@@ -233,7 +235,7 @@ def test_validation_error_exposes_constraints_without_input():
     with pytest.raises(ValidationError) as exc:
         QueryInput(limit=21)
     error = json.loads(validation_error_content(exc.value))["error"]
-    assert error["fields"] == [{"field": "limit", "rule": "less_than_equal", "le": 20}]
+    assert error["fix"]["fields"] == [{"name": "limit", "problem": "out_of_range", "expected": "≤ 20"}]
 
 
 def test_schema_summary_preserves_nullable_array_and_integer_constraints():

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from src.extension_api.registrar import OwnedPath
+from src.resources.policy import ResourceReadOnlyError
 
 from .models import Rule
 from .loader import RuleLoader
@@ -42,7 +43,7 @@ def _slugify_name(name: str) -> str:
 class RuleManager:
     """
     Rule 管理器
-
+    
     负责：
     1. 加载和管理 rules
     2. 根据 agent 类型筛选 rules
@@ -72,9 +73,15 @@ class RuleManager:
         rules = self.loader.load_all()
         self._rules = {r.id: r for r in rules}
         logger.info(f"RuleManager 已加载 {len(self._rules)} 个 rules")
+        
+        self.resource_owners = {
+            rule.id: rule.metadata["resource_owner"] for rule in rules
+            if rule.metadata.get("resource_read_only") and rule.metadata.get("resource_owner")
+        }
 
         # 同步配置文件
         if self.config_manager:
+            self.config_manager.resource_owners = self.resource_owners
             rule_ids = list(self._rules.keys())
             self.config_manager.sync_with_directory(rule_ids)
 
@@ -162,7 +169,7 @@ class RuleManager:
         获取适用于指定 agent 类型的 rules（所有过滤条件从 config 读取）。
 
         Args:
-            agent_type: agent 类型（如 "coder", "researcher"）
+            agent_type: agent 类型（如 "subagent"）
             workflow_context: 是否为工作流上下文（影响 workflow_only 规则可见性）
             visible_rule_group_ids: agent 可见的规则组 ID 列表。
                 - None：不做组过滤（向后兼容，如 API 查询场景）
@@ -234,17 +241,17 @@ class RuleManager:
                                         visible_rule_group_ids=visible_rule_group_ids)
         if not rules:
             return ""
-
+        
         parts = ["<rules>"]
-
+        
         # 添加引导语
         if preamble:
             parts.append(preamble)
         else:
             parts.append("⚠️ **CRITICAL: You MUST strictly follow these rules. Violations are not acceptable.**")
-
+        
         parts.append("")
-
+        
         # 添加每个 rule
         for rule in rules:
             parts.append(f"## Rule: {rule.name}")
@@ -252,9 +259,9 @@ class RuleManager:
             parts.append("")
             parts.append(rule.content)
             parts.append("")
-
+        
         parts.append("</rules>")
-
+        
         return "\n".join(parts)
 
     def get_stats(self) -> dict:
@@ -266,10 +273,10 @@ class RuleManager:
     def get_rules_summary(self, agent_type: str | None = None) -> list[dict]:
         """
         获取 rules 摘要信息（用于 API 和前端展示）
-
+        
         Args:
             agent_type: 可选，筛选适用于指定 agent 类型的 rules
-
+        
         Returns:
             rule 摘要列表
         """
@@ -277,7 +284,7 @@ class RuleManager:
             rules = self.list_by_agent_type(agent_type)
         else:
             rules = self.list_all()
-
+        
         result = []
         for r in rules:
             summary = {
@@ -293,21 +300,21 @@ class RuleManager:
                     False,
                 ),
             }
-
+            
             # 添加配置信息（所有配置字段从 config 读取）
             if self.config_manager:
                 config = self.config_manager.get_config(r.id)
                 summary["config"] = config
                 summary["group_ids"] = self.config_manager.get_rule_group_ids(r.id)
                 summary["agent_types"] = self.config_manager.get_agent_types(r.id)
-
+                
                 wf_only = self.config_manager.get_workflow_only(r.id)
                 if wf_only is not None:
                     summary["workflow_only"] = wf_only
                 else:
                     rule_config = self.config_manager.get_rule_configs().get(r.id, {})
                     summary["workflow_only"] = rule_config.get("workflow_only", False)
-
+                
                 rule_config = self.config_manager.get_rule_configs().get(r.id, {})
                 summary["enabled"] = rule_config.get("enabled", True)
             else:
@@ -316,23 +323,24 @@ class RuleManager:
                 summary["agent_types"] = []
                 summary["workflow_only"] = False
                 summary["enabled"] = True
-
+            
             result.append(summary)
-
+        
         return result
 
     def create_rule(self, rule_data: dict) -> Rule:
         """
         创建新 rule
-
+        
         Args:
             rule_data: rule 数据
-
+        
         Returns:
             创建的 Rule 对象
         """
         rule = Rule.from_dict(rule_data)
-
+        self._assert_plugin_writable(rule.id, rule_data, operation="create")
+        
         if self.loader.save_rule(rule):
             self._rules[rule.id] = rule
             logger.info(f"成功创建 rule: {rule.id}")
@@ -340,17 +348,26 @@ class RuleManager:
         else:
             raise Exception(f"保存 rule 失败: {rule.id}")
 
+    def _assert_plugin_writable(self, rule_id, fields=(), *, operation="update"):
+        if self.config_manager:
+            self.config_manager.assert_writable("rules", rule_id, fields, operation=operation)
+        rule = self._rules.get(rule_id)
+        owner = rule.metadata.get("resource_owner") if rule else None
+        if rule and rule.metadata.get("resource_read_only"):
+            raise ResourceReadOnlyError("rules", "rules", rule_id, owner, fields, operation)
+
     def update_rule(self, rule_id: str, updates: dict) -> Rule:
         """
         更新 rule
-
+        
         Args:
             rule_id: rule ID
             updates: 要更新的字段
-
+        
         Returns:
             更新后的 Rule 对象
         """
+        self._assert_plugin_writable(rule_id, updates)
         rule = self.get_rule(rule_id)
         if not rule:
             raise Exception(f"Rule 不存在: {rule_id}")
@@ -358,7 +375,7 @@ class RuleManager:
             raise PermissionError(
                 f"Plugin Rule 是只读资源，不能直接修改: {rule_id}"
             )
-
+        
         # 更新字段（白名单限制，防止修改 id、metadata 等不可变字段）
         ALLOWED_FIELDS = {"name", "description", "summary", "content", "version", "author"}
         for key, value in updates.items():
@@ -369,7 +386,7 @@ class RuleManager:
                 logger.warning(f"update_rule: Rule 对象不存在字段 '{key}'")
                 continue
             setattr(rule, key, value)
-
+        
         if self.loader.save_rule(rule):
             self._rules[rule_id] = rule
             logger.info(f"成功更新 rule: {rule_id}")
@@ -380,39 +397,40 @@ class RuleManager:
     def delete_rule(self, rule_id: str) -> bool:
         """
         删除 rule
-
+        
         Args:
             rule_id: rule ID
-
+        
         Returns:
             True 如果删除成功
         """
+        self._assert_plugin_writable(rule_id, operation="delete")
         if rule_id not in self._rules:
             return False
         if self._rules[rule_id].metadata.get("resource_read_only"):
             raise PermissionError(
                 f"Plugin Rule 是只读资源，不能直接删除: {rule_id}"
             )
-
+        
         if self.loader.delete_rule(rule_id):
             del self._rules[rule_id]
-
+            
             # 同时删除配置
             if self.config_manager:
                 self.config_manager.remove_rule(rule_id)
-
+            
             logger.info(f"成功删除 rule: {rule_id}")
             return True
-
+        
         return False
 
     def initialize_if_empty(self):
         """如果 rules 目录为空，创建示例 rules"""
         if len(self._rules) > 0:
             return
-
+        
         logger.info("Rules 目录为空，创建示例 rules...")
-
+        
         # 示例 rule 1: 禁止破坏性操作
         rule1 = Rule(
             id="no-destructive-operations",
@@ -422,7 +440,7 @@ class RuleManager:
             version="1.0",
             author="system",
         )
-
+        
         # 示例 rule 2: 代码审查标准
         rule2 = Rule(
             id="code-review-standards",
@@ -432,7 +450,7 @@ class RuleManager:
             version="1.0",
             author="system",
         )
-
+        
         for rule in [rule1, rule2]:
             try:
                 self.loader.save_rule(rule)

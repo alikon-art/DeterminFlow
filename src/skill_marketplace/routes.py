@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import ipaddress
-import os
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from src.account.portal import AccountRequestError
+from src.web.desktop_access import require_desktop_local
 
 from .catalog import (
     DEFAULT_PAGE,
@@ -147,38 +145,11 @@ class ReportCommunityReviewRequest(BaseModel):
 
 
 def _service(request: Request) -> SkillMarketplaceService:
-    if os.getenv("DETERMINFLOW_DESKTOP") != "1":
-        raise HTTPException(status_code=404, detail="Not found")
-    origin = request.headers.get("origin")
-    try:
-        local_peer = (
-            request.client is not None
-            and ipaddress.ip_address(request.client.host).is_loopback
-        )
-        local_host = _loopback_host(request.url.hostname)
-        local_origin = not origin or (
-            urlsplit(origin).scheme in {"http", "https"}
-            and _loopback_host(urlsplit(origin).hostname)
-        )
-    except ValueError:
-        local_peer = local_host = local_origin = False
-    if not (local_peer and local_host and local_origin):
-        raise HTTPException(status_code=403, detail="资源广场桌面接口仅允许本机访问")
+    require_desktop_local(request, detail="资源广场桌面接口仅允许本机访问")
     service = getattr(request.app.state, "resource_marketplace_service", None)
     if not isinstance(service, SkillMarketplaceService):
         raise HTTPException(status_code=503, detail="资源广场尚未初始化")
     return service
-
-
-def _loopback_host(host: str | None) -> bool:
-    if host == "localhost":
-        return True
-    if host is None:
-        return False
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def _private(payload: object) -> JSONResponse:

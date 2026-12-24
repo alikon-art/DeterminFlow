@@ -3,12 +3,9 @@ name: automation-guide
 description: >-
   创建、查看、更新、暂停、恢复、立即运行、删除或排查 DeterminFlow Cron 自动化任务时必须加载此技能；也适用于 once/interval/cron 调度、时区、Agent 类型与权限、重复次数、静默输出、失败重试和历史输出核验。
 metadata:
-  display_name: automation-guide
-  version: 1.0.0
-  author: system
-  category: workflow
-  priority: 50
-  workflow_only: false
+  version: 1.0.1
+  author: DeterminFlow
+  language: zh-CN
 ---
 
 # Cron 自动化指南
@@ -102,7 +99,7 @@ status/list
 ## 常见错误
 
 - 使用不带时区的 `once`：执行时间解释不明确。
-- 默认 `researcher` 没有所需写工具：先选择或设计正确 Agent Definition。
+- 直接沿用默认的 `subagent`：它能写文件、执行命令，只读任务应选择或设计权限更窄的 Agent Definition。
 - 只看 Job `enabled=true` 就宣称自动化成功：必须检查运行状态与新 output。
 - `interval` 任务没有 repeat 或停止条件：会无限消耗资源。
 - Prompt 写“继续上次任务”：独立运行拿不到原聊天上下文。
