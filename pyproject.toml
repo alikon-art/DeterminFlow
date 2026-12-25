@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "determinflow"
-version = "2.0.0"
+version = "2.0.1"
 description = "A recoverable and auditable AI workflow runtime"
 readme = "README.md"
 requires-python = ">=3.11"

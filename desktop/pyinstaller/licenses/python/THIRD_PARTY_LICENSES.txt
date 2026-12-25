@@ -3,7 +3,7 @@ Third-Party C Libraries Bundled with or Statically Linked into the Packaged Pyth
 The packaged DeterminFlow backend embeds a standalone CPython 3.11 runtime built by
 python-build-standalone (https://github.com/astral-sh/python-build-standalone).
 Python's own license is in LICENSE.txt alongside this file. Depending on the target
-platform (macOS arm64 or Windows x64), the embedded Python runtime statically links
+platform (macOS or Windows x64), the embedded Python runtime statically links
 or bundles the following third-party C libraries under their respective licenses:
 
 ==============================================================================

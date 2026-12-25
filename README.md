@@ -234,6 +234,7 @@ Core 不加载公益模型服务逻辑。
 |---|---|---|
 | Windows x64 | `DeterminFlow_<版本号>_x64-setup.exe` | `DeterminFlow_<版本号>_x64-full-setup.exe` |
 | macOS Apple Silicon（M 系列芯片） | `DeterminFlow_<版本号>_aarch64.dmg` | `DeterminFlow_<版本号>_aarch64-full.dmg` |
+| macOS Intel（v2.0.1 起） | `DeterminFlow_<版本号>_x64.dmg` | `DeterminFlow_<版本号>_x64-full.dmg` |
 
 Core 不捆绑插件；Full 预装 `bishu-novel`、`public-api` 和 `cli-agents`。
 首次启动按引导配置自有模型 API，或选择公益模型体验。
@@ -241,8 +242,8 @@ Core 不捆绑插件；Full 预装 `bishu-novel`、`public-api` 和 `cli-agents`
 macOS 包采用 ad-hoc 签名，尚未经过 Apple 公证。将应用拖入“应用程序”后，若系统阻止打开，
 在“系统设置 → 隐私与安全性”中选择“仍要打开”，再确认。macOS 当前通过下载安装包手动更新。
 
-升级安装包保留用户数据、模型配置和已安装插件。**已有插件不会被 Full 快照覆盖**；请到插件页检查更新，
-更新后重启应用。官方插件支持签名 HTTPS 加速下载，Git 是回退途径。
+升级安装包保留用户数据、模型配置和已安装插件。已安装的插件保持原版本，
+只有与新版本不兼容的官方插件会自动换新；其他插件请到插件页检查更新，更新后重启应用。官方插件支持签名 HTTPS 加速下载，Git 是回退途径。
 
 ### 从源码运行
 

@@ -21,9 +21,9 @@ from desktop.scripts import build_backend as build_module
 from desktop.scripts import stage_defaults as defaults_module
 from desktop.scripts.install_macos_build_dependencies import (
     CLAUDE_AGENT_SDK,
-    MACOS_WHEEL_PLATFORM,
     PACKAGING_TOOLS,
     build_macos_dependency_commands,
+    macos_requirements,
 )
 from desktop.scripts.smoke_backend import _assert_single_process
 from desktop.scripts.smoke_cli_sessions import install_fake_cli, shell_environment
@@ -194,91 +194,145 @@ def test_desktop_refreshes_only_core_owned_official_plugin_sources(
     assert refresh_official_plugin_sources(user_root, defaults) is False
 
 
-def test_full_snapshot_merges_and_enables_plugins_only_once(tmp_path: Path) -> None:
-    snapshot = tmp_path / "snapshot"
-    checkout = snapshot / "checkouts" / "bishu-novel" / "commit-digest"
-    checkout.mkdir(parents=True)
-    (checkout / "extension.toml").write_text("[extension]\n", encoding="utf-8")
-    record = {
-        "source": "https://github.com/alikon-art/DeterminFlow-Plugins.git",
+OFFICIAL_SOURCE = "https://github.com/alikon-art/DeterminFlow-Plugins.git"
+
+
+def _plugin_record(plugin_id: str, version: str, **changes: object) -> dict:
+    return {
+        "source": OFFICIAL_SOURCE,
         "source_kind": "git",
         "trust": "official",
-        "subdirectory": "plugins/bishu-novel",
-        "resource_prefix": "bishu-novel",
+        "subdirectory": f"plugins/{plugin_id}",
+        "resource_prefix": plugin_id,
         "resource_prefix_override": None,
         "active_revision": {
             "commit": "a" * 40,
             "content_sha256": "b" * 64,
-            "checkout": "checkouts/bishu-novel/commit-digest",
+            "checkout": f"checkouts/{plugin_id}/{version}",
             "requested_ref": "main",
         },
         "history": [],
         "pending_action": None,
+        **changes,
     }
-    (snapshot / "plugins.lock.json").write_text(
-        json.dumps({"schema_version": 1, "plugins": {"bishu-novel": record}}),
-        encoding="utf-8",
+
+
+def _write_plugins(root: Path, records: dict[str, dict]) -> None:
+    """Write a plugin directory whose checkouts carry the version in their directory name."""
+    for record in records.values():
+        checkout = root / record["active_revision"]["checkout"]
+        checkout.mkdir(parents=True)
+        (checkout / "extension.toml").write_text(f'[extension]\nversion = "{checkout.name}"\n', encoding="utf-8")
+    (root / "plugins.lock.json").write_text(
+        json.dumps({"schema_version": 1, "plugins": records}), encoding="utf-8"
     )
-    (snapshot / "release-plugins.json").write_text(
-        json.dumps({"schema_version": 1, "plugins": {"bishu-novel": {}}}),
-        encoding="utf-8",
+
+
+def _snapshot(root: Path, **versions: str) -> Path:
+    records = {name.replace("_", "-"): version for name, version in versions.items()}
+    _write_plugins(root, {name: _plugin_record(name, version) for name, version in records.items()})
+    (root / "release-plugins.json").write_text(
+        json.dumps({"schema_version": 1, "plugins": records}), encoding="utf-8"
     )
-    user_root = tmp_path / "user"
-    config = user_root / "config" / "extensions.json"
+    return root
+
+
+def _user(root: Path, enabled: list[str], records: dict[str, dict] | None = None) -> Path:
+    config = root / "config" / "extensions.json"
     config.parent.mkdir(parents=True)
-    config.write_text(
-        json.dumps({"enabled": ["existing"], "strict_startup": False}),
-        encoding="utf-8",
-    )
+    config.write_text(json.dumps({"enabled": enabled, "strict_startup": False}), encoding="utf-8")
+    if records is not None:
+        _write_plugins(root / "data" / "plugins", records)
+    return root
+
+
+def _installed(user_root: Path) -> dict[str, dict]:
+    lock = user_root / "data" / "plugins" / "plugins.lock.json"
+    return json.loads(lock.read_text(encoding="utf-8"))["plugins"]
+
+
+def _enabled(user_root: Path) -> list[str]:
+    return json.loads((user_root / "config" / "extensions.json").read_text(encoding="utf-8"))["enabled"]
+
+
+def test_full_snapshot_merges_and_enables_plugins_only_once(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path / "snapshot", bishu_novel="0.2.3")
+    user_root = _user(tmp_path / "user", ["existing"])
 
     assert seed_bundled_plugins(user_root, snapshot) == ["bishu-novel"]
     assert seed_bundled_plugins(user_root, snapshot) == []
-    enabled = json.loads(config.read_text(encoding="utf-8"))["enabled"]
-    assert enabled == ["existing", "bishu-novel"]
-    installed = json.loads(
-        (user_root / "data" / "plugins" / "plugins.lock.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert installed["plugins"]["bishu-novel"] == record
+    assert _enabled(user_root) == ["existing", "bishu-novel"]
+    assert _installed(user_root) == {"bishu-novel": _plugin_record("bishu-novel", "0.2.3")}
 
 
-def test_full_snapshot_preserves_existing_plugin_record(tmp_path: Path) -> None:
-    snapshot = tmp_path / "snapshot"
-    snapshot.mkdir()
-    bundled_record = {"active_revision": {"checkout": "invalid"}}
-    (snapshot / "plugins.lock.json").write_text(
-        json.dumps(
-            {"schema_version": 1, "plugins": {"bishu-novel": bundled_record}}
-        ),
-        encoding="utf-8",
-    )
-    (snapshot / "release-plugins.json").write_text(
-        json.dumps({"schema_version": 1, "plugins": {"bishu-novel": {}}}),
-        encoding="utf-8",
-    )
-    user_root = tmp_path / "user"
-    config = user_root / "config" / "extensions.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(
-        json.dumps({"enabled": [], "strict_startup": False}), encoding="utf-8"
-    )
-    existing_record = {"source": "user-managed"}
-    lock = user_root / "data" / "plugins" / "plugins.lock.json"
-    lock.parent.mkdir(parents=True)
-    lock.write_text(
-        json.dumps(
-            {"schema_version": 1, "plugins": {"bishu-novel": existing_record}}
-        ),
-        encoding="utf-8",
-    )
+def test_full_snapshot_keeps_compatible_plugins_and_their_disabled_state(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path / "snapshot", bishu_novel="0.2.3")
+    existing = {"bishu-novel": _plugin_record("bishu-novel", "0.2.2")}
+    user_root = _user(tmp_path / "user", [], existing)
 
     assert seed_bundled_plugins(user_root, snapshot) == []
-    stored = json.loads(lock.read_text(encoding="utf-8"))
-    assert stored["plugins"]["bishu-novel"] == existing_record
-    assert json.loads(config.read_text(encoding="utf-8"))["enabled"] == [
-        "bishu-novel"
-    ]
+    assert _installed(user_root) == existing
+    assert _enabled(user_root) == []
+
+
+def test_incompatible_public_api_left_by_an_old_full_installer_is_replaced(tmp_path: Path) -> None:
+    # 2.0.0 installed over 1.1.1 Full seeded 0.1.37, which cannot store credentials.
+    user_root = _user(tmp_path / "user", [])
+    seed_bundled_plugins(user_root, _snapshot(tmp_path / "old", public_api="0.1.37"))
+    state = user_root / "data" / "plugins" / "data" / "public-api" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text("{}", encoding="utf-8")
+    config = user_root / "config" / "extensions.json"
+    config.write_text(json.dumps({"enabled": [], "strict_startup": False}), encoding="utf-8")
+
+    snapshot = _snapshot(tmp_path / "new", public_api="0.1.38")
+    assert seed_bundled_plugins(user_root, snapshot) == ["public-api"]
+
+    old = _plugin_record("public-api", "0.1.37")["active_revision"]
+    assert _installed(user_root)["public-api"] == _plugin_record("public-api", "0.1.38", history=[old])
+    assert (user_root / "data" / "plugins" / "checkouts" / "public-api" / "0.1.38" / "extension.toml").is_file()
+    assert state.is_file()
+    assert _enabled(user_root) == []
+    assert seed_bundled_plugins(user_root, snapshot) == []
+
+
+def test_incompatible_plugin_is_replaced_although_the_snapshot_was_merged_before(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path / "snapshot", public_api="0.1.38")
+    user_root = _user(tmp_path / "user", ["public-api"])
+    seed_bundled_plugins(user_root, snapshot)
+    override = _plugin_record(
+        "public-api", "0.1.37", resource_prefix="mine", resource_prefix_override="mine"
+    )
+    _write_plugins(user_root / "data" / "plugins", {"public-api": override})
+
+    assert seed_bundled_plugins(user_root, snapshot) == ["public-api"]
+    record = _installed(user_root)["public-api"]
+    assert record["active_revision"]["checkout"] == "checkouts/public-api/0.1.38"
+    assert (record["resource_prefix"], record["resource_prefix_override"]) == ("mine", "mine")
+
+
+@pytest.mark.parametrize("changes,version", [
+    ({"source": "https://example.test/fork.git", "trust": "third_party"}, "0.1.37"),
+    ({"pending_action": "remove"}, "0.1.37"),
+    ({}, "0.1.39"),
+], ids=["not official", "being uninstalled", "newer than the snapshot"])
+def test_full_snapshot_never_replaces(tmp_path: Path, changes: dict, version: str) -> None:
+    existing = {"public-api": _plugin_record("public-api", version, **changes)}
+    user_root = _user(tmp_path / "user", ["public-api"], existing)
+
+    assert seed_bundled_plugins(user_root, _snapshot(tmp_path / "new", public_api="0.1.38")) == []
+    assert _installed(user_root) == existing
+
+
+def test_a_later_snapshot_does_not_bring_back_an_uninstalled_plugin(tmp_path: Path) -> None:
+    user_root = _user(tmp_path / "user", [])
+    seed_bundled_plugins(user_root, _snapshot(tmp_path / "old", bishu_novel="0.2.2"))
+    lock = user_root / "data" / "plugins" / "plugins.lock.json"
+    lock.write_text(json.dumps({"schema_version": 1, "plugins": {}}), encoding="utf-8")
+
+    snapshot = _snapshot(tmp_path / "new", bishu_novel="0.2.3", cli_agents="0.1.0")
+    assert seed_bundled_plugins(user_root, snapshot) == ["cli-agents"]
+    assert set(_installed(user_root)) == {"cli-agents"}
 
 
 def test_bundled_plugin_verifier_rejects_empty_snapshot(tmp_path: Path) -> None:
@@ -383,21 +437,22 @@ def test_runtime_config_consumers_follow_redirected_config_dir(tmp_path: Path) -
     )
 
 
-def test_macos_build_dependencies_are_resolved_for_macos_11_arm64(
-    tmp_path: Path,
+@pytest.mark.parametrize("machine", ["arm64", "x86_64"])
+def test_macos_build_dependencies_are_resolved_for_macos_11(
+    tmp_path: Path, machine: str,
 ) -> None:
     python = tmp_path / "venv" / "bin" / "python"
     wheelhouse = tmp_path / "wheelhouse"
     download, install = build_macos_dependency_commands(
-        REPO_ROOT,
+        tmp_path / "requirements.txt",
         wheelhouse,
+        machine=machine,
         python_executable=python,
         python_version="3.11",
     )
 
-    assert MACOS_WHEEL_PLATFORM == "macosx_11_0_arm64"
     assert download[:4] == [str(python), "-m", "pip", "download"]
-    assert download[download.index("--platform") + 1] == MACOS_WHEEL_PLATFORM
+    assert download[download.index("--platform") + 1] == f"macosx_11_0_{machine}"
     assert download[download.index("--python-version") + 1] == "3.11"
     assert "--only-binary=:all:" in download
     assert install[:4] == [str(python), "-m", "pip", "install"]
@@ -406,6 +461,17 @@ def test_macos_build_dependencies_are_resolved_for_macos_11_arm64(
     assert "pyinstaller==6.21.0" in install
     assert "pytest==9.1.1" in install
     assert CLAUDE_AGENT_SDK in install
+
+
+def test_only_intel_macs_get_the_last_cryptography_with_an_intel_wheel() -> None:
+    locked = (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8")
+    intel = macos_requirements(locked, "x86_64")
+
+    assert macos_requirements(locked, "arm64") == locked
+    assert [line for line in intel.splitlines() if line not in locked.splitlines()] == ["cryptography==48.0.1"]
+    assert len(intel.splitlines()) == len(locked.splitlines())
+    with pytest.raises(RuntimeError, match="cryptography"):
+        macos_requirements("httpx==1.0\n", "x86_64")
 
 
 def test_backend_smoke_requires_the_single_process_executor() -> None:

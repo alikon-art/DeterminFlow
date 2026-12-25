@@ -15,7 +15,7 @@
 | `scripts/build_backend.py` | 构建后端，`--flavor core` 或 `--flavor full` |
 | `scripts/stage_official_plugins.py` | 按锁文件准备 Full 预装的官方插件 |
 | `scripts/refresh_official_plugin_lock.py` | 更新 `official-plugins.lock.json`，`--check` 只检查 |
-| `scripts/install_macos_build_dependencies.py` | 在 macOS 上安装按 11.0 兼容目标构建的依赖 |
+| `scripts/install_macos_build_dependencies.py` | 在 macOS 上安装按 11.0 兼容目标构建的依赖，Apple 芯片和 Intel 各用自己的 |
 | `scripts/sign_macos_backend.py` | 对 macOS 后端内的二进制签名 |
 | `scripts/verify_backend.py` | 检查暂存的默认配置、构建好的后端和预装插件 |
 | `scripts/smoke_backend.py` | 启动构建好的后端，检查任务执行和数据库 |
@@ -30,8 +30,11 @@
 | Core | 只有 DeterminFlow Core，不捆绑插件 |
 | Full | 同一个 Core，加 `official-plugins.lock.json` 锁定的官方插件 |
 
-两者使用同样的数据目录和更新方式。Full 首次启动时把预装插件合并进用户数据并启用一次；已有的插件记录不会被覆盖，
-用户停用的插件也不会在以后启动时被重新启用。
+两者使用同样的数据目录和更新方式。Full 首次启动时把预装插件合并进用户数据并启用一次；已安装的插件保持原版本，
+只有与当前后端不兼容的官方插件（`python/runtime.py` 的 `MINIMUM_PLUGIN_VERSIONS`）会换成预装的版本，旧版本留作回退。
+用户停用的插件不会被重新启用，卸载过的不会被装回。
+
+Windows 自动更新使用 Full 安装包：原来有预装插件的继续保留，原来是 Core 的更新后仍不带插件。
 
 官方插件可以在插件页单独更新，优先使用带签名的 HTTPS 下载；下载不可用、签名或内容校验失败时回退到 Git。
 

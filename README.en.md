@@ -250,6 +250,7 @@ interface; Python, Node.js, and Git are not required.
 |---|---|---|
 | Windows x64 | `DeterminFlow_<version>_x64-setup.exe` | `DeterminFlow_<version>_x64-full-setup.exe` |
 | macOS Apple Silicon (M-series) | `DeterminFlow_<version>_aarch64.dmg` | `DeterminFlow_<version>_aarch64-full.dmg` |
+| macOS Intel (since v2.0.1) | `DeterminFlow_<version>_x64.dmg` | `DeterminFlow_<version>_x64-full.dmg` |
 
 Core bundles no plugins. Full includes `bishu-novel`, `public-api`, and `cli-agents`. Use the first-run guide
 to configure your own model API or try the public model service.
@@ -258,8 +259,8 @@ The macOS app is ad-hoc signed and has not been notarized by Apple. Drag it into
 If macOS blocks opening it, use **System Settings → Privacy & Security → Open Anyway** and confirm.
 macOS updates currently require downloading and installing the new package manually.
 
-Upgrade installers preserve your user data, model configuration, and installed plugins. **Full does not
-overwrite existing plugins.** Check for plugin updates in the app and restart after updating. Official plugins
+Upgrade installers preserve your user data, model configuration, and installed plugins. Installed plugins
+keep their version; only an official plugin that does not work with the new release is replaced. Check for other plugin updates in the app and restart after updating. Official plugins
 support signed HTTPS downloads, with Git as a fallback.
 
 ### Run from source
