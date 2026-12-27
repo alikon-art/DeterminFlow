@@ -336,6 +336,56 @@ def test_rest_ws_replay_resize_restart_and_close(setup):
         assert relative["cwd"] == str(work.resolve())
 
 
+def test_a_draft_project_terminal_continues_in_the_session_it_becomes(setup, monkeypatch):
+    import src.projects.store as store_module
+
+    manager, home = setup
+    store = store_module.ProjectStore(home / "data")
+    monkeypatch.setattr(store_module, "_store", store)
+    folder = home / "proj"
+    folder.mkdir()
+    project = store.add(str(folder))
+    sessions = _sessions(home, ("new", "main", None), ("other", "main", None))
+
+    async def create_main_session(**_kwargs):
+        return {"success": True, "session_id": "new"}
+
+    monkeypatch.setattr(sessions, "create_main_session", create_main_session)
+    scope = f"project:{project.id}"
+    base = f"/api/sessions/{scope}/terminals"
+    with _client(sessions) as client:
+        assert client.get("/api/sessions/project:missing/terminals").status_code == 404
+        term = client.post(base).json()["terminal"]
+        assert term["cwd"] == str(folder.resolve()) and term["root_session_id"] == scope
+        pid = manager.get(scope, term["id"]).pid
+        socket = f'/ws/terminal/{term["id"]}?session_id='
+        with client.websocket_connect(socket + scope) as ws:
+            _receive(ws, lambda f: f["type"] == "snapshot")
+            # Another client creating a session in the project leaves the draft's terminals alone.
+            client.post("/api/sessions/main/new", json={"project_id": project.id})
+            assert client.get(base).json()["terminals"]
+            client.post("/api/sessions/main/new", json={"project_id": project.id, "take_project_terminals": True})
+            # The page is still on the draft for a moment: what is typed there is not lost.
+            ws.send_json({"type": "input", "data": "printf 'KEPT_%s\\n' OK\r"})
+            streamed = b""
+            while b"KEPT_OK" not in streamed:
+                streamed += base64.b64decode(_receive(ws, lambda f: f["type"] == "output")["data"])
+        assert client.get(base).json()["terminals"] == []
+        listed = client.get("/api/sessions/new/terminals").json()["terminals"]
+        assert [(item["id"], item["root_session_id"]) for item in listed] == [(term["id"], "new")]
+        assert manager.get("new", term["id"]).pid == pid
+        for stranger in (scope, "other"):
+            with client.websocket_connect(socket + stranger) as ws:
+                with pytest.raises(WebSocketDisconnect) as rejected:
+                    ws.receive_json()
+                assert rejected.value.code == 4404
+
+        left = client.post(base).json()["terminal"]
+        left_pid = manager.get(scope, left["id"]).pid
+        assert client.delete(f"/api/projects/{project.id}").status_code == 200
+        assert process_identity(left_pid) is None and process_identity(pid) is not None
+
+
 def test_feature_gate_and_ineligible_root_reject_both_transports(setup, monkeypatch):
     _, home = setup
     sessions = _sessions(

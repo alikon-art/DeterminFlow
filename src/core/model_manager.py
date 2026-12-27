@@ -806,8 +806,9 @@ class ModelManager:
         model_config = models_config.get(model_name, {})
         return model_config if isinstance(model_config, dict) else {}
 
-    def _explicit_image_input(self, model_config: Dict) -> bool:
-        return model_config.get("supports_image_input") is True
+    def _accepts_image_input(self, model_config: Dict) -> bool:
+        # 没写就算支持，只有明确写 false 才不送图。
+        return model_config.get("supports_image_input") is not False
 
     def get_model_capabilities(self, model_override: str) -> Dict:
         """Return parameter fields claimed by the selected model Adapter."""
@@ -824,7 +825,7 @@ class ModelManager:
                 model_params.get("reasoning_effort", {}).get("options", [])
             ),
             "model_params": model_params,
-            "supports_image_input": self._explicit_image_input(
+            "supports_image_input": self._accepts_image_input(
                 self._model_config_entry(provider, model_name)
             ),
         }
@@ -884,7 +885,7 @@ class ModelManager:
                     "provider_type": self.get_model_provider_type(
                         provider_id, model_name
                     ),
-                    "supports_image_input": self._explicit_image_input(model_config),
+                    "supports_image_input": self._accepts_image_input(model_config),
                 }
 
         # 使用默认模型
@@ -897,7 +898,7 @@ class ModelManager:
             "model_name": "",
             "maxContextTokens": DEFAULT_MAX_CONTEXT_TOKENS,
             "provider_name": "",
-            "supports_image_input": False,
+            "supports_image_input": True,
         }
 
 

@@ -75,7 +75,6 @@ LABELS = {
     "CODING_WORKSPACE_MAX_SIZE": "工作目录上限",
     "CODING_WORKSPACE_COPY_ON_CREATE": "创建子会话时复制主会话工作目录",
     "CODING_WORKSPACE_COPY_EXCLUDES": "复制时排除",
-    "AGENT_MESSAGE_HEADER": "消息标头模板",
     "SESSION_HISTORY_MAX_ENTRIES": "历史会话保留数",
     "ROUNDTABLE_MAX_IDLE_CYCLES": "圆桌主持人最大空闲循环",
 }

@@ -243,6 +243,7 @@ class SessionLifecycleMixin(SessionLifecycleOperationsMixin, SessionRehydrationM
                 "session_id": session_id,
                 "status": getattr(metadata, "status", "completed"),
                 "cleared_inbox_count": 0,
+                "turn_state": "idle",
                 "message": f"会话 {session_id} 当前未在内存中执行",
             }
 
@@ -261,6 +262,10 @@ class SessionLifecycleMixin(SessionLifecycleOperationsMixin, SessionRehydrationM
                     "message": f"会话 {session_id} 的 CLI 运行时不支持中断本轮",
                 }
 
+        # 下一轮会换新的结果对象，所以等待之前先取本轮的引用。
+        turn_outcome = session._turn_outcome if session.invocation_active else None
+        from src.agent.session_message import next_message_seq
+        stop_seq = next_message_seq()
         cleared = session.clear_pending_inbox()
         await session.abort()
         if session.invocation_active:
@@ -280,6 +285,8 @@ class SessionLifecycleMixin(SessionLifecycleOperationsMixin, SessionRehydrationM
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                 pass
 
+        # 本轮取走又退回的消息不能在清空之后重新出现。留存的不动。
+        cleared += session.discard_returned_inbox(stop_seq)
         session._abort_requested = False
         if session.status in {"error", "streaming"} and not session.termination_requested:
             session.status = "running" if session.session_type == "main" else "completed"
@@ -298,6 +305,10 @@ class SessionLifecycleMixin(SessionLifecycleOperationsMixin, SessionRehydrationM
             "session_id": session_id,
             "status": session.status,
             "cleared_inbox_count": cleared,
+            "turn_state": (
+                "idle" if turn_outcome is None
+                else "rolled_back" if turn_outcome["rolled_back"] else "kept"
+            ),
             "message": f"已停止会话 {session_id} 本轮执行，会话已保留，可通过 send_message 续接",
         }
 
@@ -421,6 +432,8 @@ class SessionLifecycleMixin(SessionLifecycleOperationsMixin, SessionRehydrationM
 
         await session.wait_for_history_write()
         await session.delete_checkpoint()
+        from src.core.tool_images import remove_session_images
+        await asyncio.to_thread(remove_session_images, session_id)
         if self._workspace_manager and session.session_type == "sub":
             self._workspace_manager.cleanup_workspace(session_id)
         try:
@@ -480,6 +493,9 @@ class SessionLifecycleMixin(SessionLifecycleOperationsMixin, SessionRehydrationM
             sessions_dir=SESSIONS_DIR,
             allow_backfill=hot_runtime_scope in {None, "interactive"},
         )
+        if hot_runtime_scope in {None, "interactive"}:
+            from src.agent.session_restart_scan import scan_interrupted_sessions
+            scan_interrupted_sessions(self)
         from src.web.event_bus import event_bus
         for metadata in self._session_catalog.values():
             if metadata.checkpoint_restricted:

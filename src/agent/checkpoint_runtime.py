@@ -25,6 +25,7 @@ class CheckpointRuntimeMixin:
             session = self.get_session(session_id)
         if session is not None:
             await session.reconcile_follow_ups()
+            await session.reconcile_merged_messages()
             if not session._follow_up_reconciling:
                 await session.refresh_checkpoint_projection(persist=False)
                 await session._publish_follow_up_change()

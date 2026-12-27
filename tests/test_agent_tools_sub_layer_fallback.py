@@ -58,13 +58,16 @@ from tests._agent_tools_sub_layer_support import (
 # ============================================================
 
 
-def test_native_subagent_fallback_forwards_once_per_turn_truncated_to_400_chars(tmp_path, monkeypatch):
+def test_native_subagent_fallback_forwards_full_text_once_per_turn_under_4000_chars(tmp_path, monkeypatch):
     _isolate_storage(tmp_path, monkeypatch)
     manager = SessionManager()
     routed: list[dict[str, str]] = []
 
-    async def capture_route(from_session_id: str, to_session_id: str, content: str) -> dict:
-        routed.append({"from": from_session_id, "to": to_session_id, "content": content})
+    async def capture_route(
+        from_session_id: str, to_session_id: str, content: str, *, kind: str = "message", delivery: str = "auto",
+    ) -> dict:
+        del delivery
+        routed.append({"from": from_session_id, "to": to_session_id, "content": content, "kind": kind})
         return {"success": True, "message": "ok"}
 
     monkeypatch.setattr(manager, "route_message", capture_route)
@@ -84,12 +87,14 @@ def test_native_subagent_fallback_forwards_once_per_turn_truncated_to_400_chars(
             assert len(routed) == 1
             assert routed[0]["from"] == sub.session_id
             assert routed[0]["to"] == parent.session_id
-            assert routed[0]["content"] == f"[子Agent 本轮结束] {'A' * 400}"
-            assert "TAIL_MUST_BE_TRUNCATED" not in routed[0]["content"]
+            assert routed[0]["content"] == long_reply
+            assert routed[0]["kind"] == "turn_end"
+            assert "[子Agent 本轮结束]" not in routed[0]["content"]
 
             await sub.send_message("第二轮任务")
             assert len(routed) == 2
-            assert routed[1]["content"] == "[子Agent 本轮结束] 第二轮结论"
+            assert routed[1]["content"] == "第二轮结论"
+            assert routed[1]["kind"] == "turn_end"
         finally:
             await manager.shutdown()
 
@@ -103,8 +108,11 @@ def test_native_subagent_does_not_duplicate_after_complete_task_or_send_message_
     manager = SessionManager()
     routed: list[dict[str, str]] = []
 
-    async def capture_route(from_session_id: str, to_session_id: str, content: str) -> dict:
-        routed.append({"from": from_session_id, "to": to_session_id, "content": content})
+    async def capture_route(
+        from_session_id: str, to_session_id: str, content: str, *, kind: str = "message", delivery: str = "auto",
+    ) -> dict:
+        del delivery
+        routed.append({"from": from_session_id, "to": to_session_id, "content": content, "kind": kind})
         return {"success": True, "message": "ok"}
 
     monkeypatch.setattr(manager, "route_message", capture_route)
@@ -165,7 +173,8 @@ def test_native_subagent_does_not_duplicate_after_complete_task_or_send_message_
         try:
             await sub_complete.send_message("任务1")
             assert len(routed) == 1
-            assert routed[0]["content"] == "[子Agent 完成] 已完成分析"
+            assert routed[0]["content"] == "已完成分析"
+            assert routed[0]["kind"] == "report"
 
             routed.clear()
             await sub_send.send_message("任务2-第一轮")
@@ -178,7 +187,8 @@ def test_native_subagent_does_not_duplicate_after_complete_task_or_send_message_
             assert len(routed) == 2
             assert routed[0]["to"] == "sibling-1"
             assert routed[1]["to"] == parent.session_id
-            assert routed[1]["content"] == "[子Agent 本轮结束] 第二轮仅联系兄弟后的总结"
+            assert routed[1]["content"] == "第二轮仅联系兄弟后的总结"
+            assert routed[1]["kind"] == "turn_end"
         finally:
             await manager.shutdown()
 

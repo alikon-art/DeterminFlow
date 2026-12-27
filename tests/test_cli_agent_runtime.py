@@ -394,7 +394,7 @@ async def test_sub_session_routes_unreported_final_text_to_parent(make_runtime):
     assert session.status == "completed"
     assert routed == [{
         "from_session_id": session.session_id, "to_session_id": "parent-1",
-        "content": "[子Agent 本轮结束] 完成",
+        "content": "完成", "kind": "turn_end",
     }]
 
 

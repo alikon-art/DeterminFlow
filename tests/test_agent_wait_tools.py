@@ -130,11 +130,11 @@ def test_check_sub_progress_wait_requires_target_and_cleans_up_cancellation():
     asyncio.run(scenario())
 
 
-def test_check_sub_progress_schema_keeps_immediate_default_and_exposes_wait():
+def test_get_session_schema_keeps_immediate_default_and_exposes_wait():
     manager = SessionManager()
     check_tool = next(
         tool for tool in create_session_tools(manager)
-        if tool.name == "check_sub_progress"
+        if tool.name == "get_session"
     )
 
     fields = check_tool.args_schema.model_fields

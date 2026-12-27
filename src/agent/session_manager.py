@@ -727,9 +727,26 @@ class SessionManager(SessionManagerPromptMixin, SessionManagerWorkflowMixin,
         final_model = planned_model
         if resume_session_id:
             final_model = session.model_id
+        from src.agent.session_creation_facts import (
+            apply_inherited_thinking,
+            classify_stored_sub_model,
+            rewritten_reasoning_effort,
+            sub_model_source,
+        )
+        parent_session = self.sessions.get(parent_id) if parent_id else None
+        requested_alias = None
+        if resume_session_id:
+            model_source = classify_stored_sub_model(session, agent_def, parent_session)
+        else:
+            model_source = sub_model_source(model_override, agent_def, parent_session)
         agent_params = dict(session.model_params) if resume_session_id else (dict(agent_def.model_params or {}) if agent_def else {})
+        if not resume_session_id:
+            apply_inherited_thinking(agent_params, parent_session, model_source)
         if reasoning_overrides:
             agent_params.update(reasoning_overrides)
+            requested_alias = rewritten_reasoning_effort(
+                reasoning_effort, reasoning_overrides.get("reasoning_effort"),
+            )
         request_fingerprint = None
         if is_workflow_node:
             from src.workflow.request_fingerprint import (
@@ -803,29 +820,44 @@ class SessionManager(SessionManagerPromptMixin, SessionManagerWorkflowMixin,
                     if snapshot.next:
                         await session.resume_checkpoint(event_callback=event_callback)
                 else:
-                    await session.send_message(
-                        content=task_description,
-                        event_callback=event_callback,
-                        max_rounds=max_rounds,
-                        checkpoint_recipient=checkpoint_recipient,
-                    )
+                    from src.agent.session_held import first_task_input, is_restart_tracked_sub
+                    if not is_workflow_node and is_restart_tracked_sub(session):
+                        parent = self._route_node(session.parent_id)
+                        session._first_task_input = first_task_input(
+                            session, task_description, parent, self._route_title(parent) if parent else "",
+                        )
+                    try:
+                        await session.send_message(
+                            content=task_description,
+                            event_callback=event_callback,
+                            max_rounds=max_rounds,
+                            checkpoint_recipient=checkpoint_recipient,
+                        )
+                    finally:
+                        session._first_task_input = None
                 _try_emit_event({"type": "session_update", "action": "status_changed", "session_id": session.session_id, "status": session.status})
             except asyncio.CancelledError as exc:
+                from src.agent.session_turn_notice import notify_turn_stopped
                 if session._abort_requested and not session.termination_requested:
                     session.status = "completed"
                     logger.info(f"Sub session {session.session_id} 本轮已中止，保留可续接状态")
+                    await notify_turn_stopped(session)
                 else:
                     session.status = "error"
                     completion_exception = exc
                     logger.info(f"Sub session {session.session_id} 被取消")
             except GraphRecursionError as exc:
                 # 已在 session._invoke_graph 中记录上下文日志，此处只标记状态
+                from src.agent.session_turn_notice import REASON_EXECUTION_LIMIT, notify_turn_failure
                 session.status = "error"
                 completion_exception = exc
+                await notify_turn_failure(session, exc, reason=REASON_EXECUTION_LIMIT, code="execution_limit")
             except Exception as e:
+                from src.agent.session_turn_notice import notify_turn_failure, notify_turn_stopped
                 if session._abort_requested and not session.termination_requested:
                     session.status = "completed"
                     logger.info(f"Sub session {session.session_id} 本轮已中止（{e}），保留可续接状态")
+                    await notify_turn_stopped(session)
                 else:
                     session.status = "error"
                     completion_exception = e
@@ -849,6 +881,9 @@ class SessionManager(SessionManagerPromptMixin, SessionManagerWorkflowMixin,
                     }
                     if session.parent_id:
                         notification["parent_session_id"] = session.parent_id
+                    # 先发会话间失败消息，界面据此不再为同一次失败画第二条气泡。
+                    if await notify_turn_failure(session, e):
+                        notification["relayed_as_message"] = True
                     await self.notification_broadcaster.put(notification)
                     if session.parent_id:
                         from src.web.event_bus import event_bus
@@ -879,4 +914,13 @@ class SessionManager(SessionManagerPromptMixin, SessionManagerWorkflowMixin,
         )
         self._sub_tasks[session.session_id] = task
 
-        return {"success": True, "session_id": session.session_id, "message": f"子会话 {session.session_id} 已创建并开始执行"}
+        from src.agent.session_creation_facts import session_creation_fields
+        return {
+            "success": True,
+            "message": f"子会话 {session.session_id} 已创建并开始执行",
+            **session_creation_fields(
+                session,
+                model_source=model_source,
+                requested_reasoning_effort=requested_alias,
+            ),
+        }

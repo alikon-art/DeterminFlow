@@ -9,10 +9,13 @@ from openai import ContentFilterFinishReasonError
 
 from src.agent.session_checkpoint import checkpoint_enabled
 from src.agent.session_errors import workflow_interrupt_public_message
+from src.agent.session_handoff import HANDOFF_MAX_CHARS as _NATIVE_FALLBACK_MAX_CHARS
+
+# session.py 仍从本模块导入这个上限名字。实际截断用的是同一个 4,000 字常量。
+__all__ = ["SessionRecoveryMixin", "_NATIVE_FALLBACK_MAX_CHARS"]
+from src.agent.session_turn_notice import route_turn_handoff
 from src.core.turn_inputs import is_turn_start_entry, is_turn_start_message
 from src.core.utils import _sanitize_tool_pairs, is_visible_to_frontend, message_content_text
-
-_NATIVE_FALLBACK_MAX_CHARS = 400
 
 
 class SessionRecoveryMixin:
@@ -24,63 +27,14 @@ class SessionRecoveryMixin:
         reported_to_origin: bool = False,
         source: str = "human",
     ) -> None:
-        """原生子代理与被发起主会话每轮结束兜底转交：未显式回报时转交最终回复前 400 字。"""
+        """原生子代理与被发起主会话每轮结束兜底转交。发给谁由 handoff_targets 决定。"""
         if self.runtime_kind != "native":
             return
-        deferred_question = getattr(self, "_turn_deferred_input_question", None)
-        wrap_up_recap = getattr(self, "_turn_wrap_up_recap", None)
-        if not final_text.strip() and not deferred_question and not wrap_up_recap:
-            return
-        manager = getattr(self, "_checkpoint_manager", None)
-        if manager is None:
-            return
-        if (
-            self.session_type == "sub"
-            and self.parent_id
-            and self.runtime_scope == "interactive"
-            and not self.workflow_id
-            and self._on_node_complete is None
-        ):
-            if reported_to_parent or not final_text.strip():
-                return
-            try:
-                await manager.route_message(
-                    from_session_id=self.session_id,
-                    to_session_id=self.parent_id,
-                    content=f"[子Agent 本轮结束] {final_text[:_NATIVE_FALLBACK_MAX_CHARS]}",
-                )
-            except Exception:
-                self._logger.warning("子会话 %s 的结束轮次兜底路由失败", self.session_id, exc_info=True)
-            return
-
-        if (
-            self.session_type == "main"
-            and self.origin_session_id
-            and source == f"agent:{self.origin_session_id}"
-        ):
-            if reported_to_origin:
-                return
-            if deferred_question:
-                title_part = f"「{self.display_title[:60]}」" if self.display_title else " "
-                notify_content = f"[会话 {self.session_id}{title_part}等待用户回答] {deferred_question}"
-            elif wrap_up_recap:
-                title_part = f"「{self.display_title[:60]}」" if self.display_title else " "
-                tail = final_text.strip()
-                body = f"{wrap_up_recap} {tail[:_NATIVE_FALLBACK_MAX_CHARS]}" if tail else wrap_up_recap
-                notify_content = f"[会话 {self.session_id}{title_part}本轮结束] {body}"
-            else:
-                if not final_text.strip():
-                    return
-                title_part = f"「{self.display_title[:60]}」" if self.display_title else ""
-                notify_content = f"[会话 {self.session_id}{title_part} 本轮结束] {final_text[:_NATIVE_FALLBACK_MAX_CHARS]}"
-            try:
-                await manager.route_message(
-                    from_session_id=self.session_id,
-                    to_session_id=self.origin_session_id,
-                    content=notify_content,
-                )
-            except Exception:
-                self._logger.warning("被发起会话 %s 的结束轮次通知失败", self.session_id, exc_info=True)
+        if reported_to_parent:
+            self._turn_reported_parent = True
+        if reported_to_origin:
+            self._turn_reported_origin = True
+        await route_turn_handoff(getattr(self, "_checkpoint_manager", None), self, final_text, source=source)
 
     async def _fail_closed_on_recoverable_interrupt(
         self,
@@ -324,12 +278,19 @@ class SessionRecoveryMixin:
             return
         if self._abort_requested:
             await self.abandon_checkpoint()
-            if self.follow_ups_taken:
+            if self.follow_ups_taken or self.merged_taken:
                 return  # Preserve the exact history until storage can be read.
+        input_removed = False
+        popped = None
         if self.lc_messages and is_turn_start_message(self.lc_messages[-1]):
             self.lc_messages.pop()
+            input_removed = True
         if rollback_record and self.record and is_turn_start_entry(self.record[-1]):
-            self.record.pop()
+            popped = self.record.pop()
+            input_removed = True
+        if input_removed and self._abort_requested:
+            from src.agent.session_held import mark_turn_rolled_back
+            mark_turn_rolled_back(self, popped)
         if sanitize_pairs:
             self.lc_messages = _sanitize_tool_pairs(self.lc_messages)
         if sync_snapshot:

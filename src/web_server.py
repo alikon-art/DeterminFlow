@@ -39,6 +39,7 @@ from src.config import (
     WORKFLOW_EXECUTOR_COUNT,
     WORKFLOW_EXECUTOR_MODE,
     WORKFLOW_EXECUTOR_RECOVERY_TIMEOUT_SECONDS,
+    WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS,
     WORKFLOWS_DIR,
     ensure_dirs,
 )
@@ -518,6 +519,7 @@ async def lifespan(app: FastAPI):
 
             workflow_executor_pool = WorkflowExecutorPool(
                 WORKFLOW_EXECUTOR_COUNT,
+                startup_timeout=WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS,
                 on_restart=_recover_after_executor_restart,
                 event_handler=_handle_executor_event,
             )

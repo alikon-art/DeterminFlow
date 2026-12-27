@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from src.agent.input_receipt import unaccepted_input
 from src.agent.session_errors import is_content_exists_risk_error
 from src.agent.session_follow_ups import STEER_DELIVERY, STEER_SETTLEMENT
+from src.agent.session_merge import MERGE_SETTLEMENT
 from src.agent.session_tool_match import (
     _build_tool_call_slots,
     _resolve_pending_tool_run_id,
@@ -75,12 +76,17 @@ class SessionInvokeStreamMixin:
                 **({"checkpoint_recovery": self._checkpoint_recovery_info} if resume_checkpoint else {}),
             })
         await self._publish_follow_up_change()
+        self._turn_source = source if isinstance(source, str) else "human"
         if self._abort_requested:
-            return await self._finish_pre_stream_abort("模型调用前")
+            text = await self._finish_pre_stream_abort("模型调用前")
+            from src.agent.session_turn_notice import notify_turn_stopped
+            await notify_turn_stopped(self, source=source)
+            return text
         if self.checkpoint_stopping:
             raise asyncio.CancelledError
 
         checkpoint_steer_ids = set()
+        checkpoint_merged_ids: set[str] = set()
         tool_calls_pending: dict[str, dict] = {}
 
         final_messages = None
@@ -139,7 +145,10 @@ class SessionInvokeStreamMixin:
                     # broke; closing the iterator raises its result again.
                     if not is_model_retry_aborted(error):
                         raise
-                await self._finish_taken_follow_ups()
+                try:
+                    await self._finish_taken_follow_ups()
+                finally:
+                    await self._finish_taken_merged()
 
         waiting_retry_payload: dict[str, Any] | None = None
         retry_budget_token = None
@@ -186,17 +195,18 @@ class SessionInvokeStreamMixin:
                     break
 
                 parents = event.get("parent_ids", ())
-                if checkpoint_steer_ids and (
+                if (checkpoint_steer_ids or checkpoint_merged_ids) and (
                     (kind == "on_chain_start" and len(parents) == 1 and name in {"tools", "tools_complete", "llm"})
                     or (kind == "on_chain_end" and not parents)
                 ):
                     snapshot = await self._checkpoint_snapshot()
                     await self._settle_checkpoint_steers(snapshot, checkpoint_steer_ids)
+                    await self._settle_checkpoint_merged(snapshot, checkpoint_merged_ids)
 
                 if kind == "on_custom_event" and name == STEER_DELIVERY:
-                    incremental_saved_count += await self._deliver_steers(event["data"])
+                    incremental_saved_count += await self._deliver_turn_inputs(event["data"])
 
-                elif kind == "on_custom_event" and name == STEER_SETTLEMENT:
+                elif kind == "on_custom_event" and name in {STEER_SETTLEMENT, MERGE_SETTLEMENT}:
                     taken, response, confirmed = event["data"]
                     last_steer = taken[-1].id
                     last_entry = next((entry for entry in reversed(self.record)
@@ -204,7 +214,8 @@ class SessionInvokeStreamMixin:
                     if last_entry is None or last_entry.get("id") == last_steer:
                         await self._append_to_record(response)
                         incremental_saved_count += 1
-                    await self._settle_steers(message.id for message in taken)
+                    settle = self._settle_steers if name == STEER_SETTLEMENT else self._settle_merged
+                    await settle(message.id for message in taken)
                     if not confirmed.done():
                         confirmed.set_result(None)
 
@@ -542,15 +553,13 @@ class SessionInvokeStreamMixin:
                         continue
                     settled_tool_call_ids.add(actual_tool_call_id)
                     if tool_name in _REPORTING_TOOLS and tool_status == "completed":
-                        if tool_name == "complete_task":
-                            reported_to_parent = True
-                        elif tool_name == "send_message":
-                            tool_args = (pending or {}).get("args")
-                            target_id = tool_args.get("session_id") if isinstance(tool_args, dict) else None
-                            if self.parent_id and (not target_id or target_id == self.parent_id):
-                                reported_to_parent = True
-                            if self.origin_session_id and target_id == self.origin_session_id:
-                                reported_to_origin = True
+                        from src.agent.session_turn_notice import note_native_report, resolve_message_target
+                        tool_args = (pending or {}).get("args")
+                        target_id = tool_args.get("session_id") if isinstance(tool_args, dict) else None
+                        target_id = resolve_message_target(target_id, self.parent_id)
+                        reported_to_parent, reported_to_origin = note_native_report(
+                            self, tool_name, target_id, reported_to_parent, reported_to_origin,
+                        )
                     await self._finish_tool_run(
                         event_callback=event_callback,
                         tool_name=tool_name,
@@ -569,6 +578,10 @@ class SessionInvokeStreamMixin:
                         taken_ids = {item["message_id"] for item in self.follow_ups_taken}
                         checkpoint_steer_ids.update(message.id for message in output["messages"]
                                                     if is_steer_message(message) and message.id in taken_ids)
+                    if self._checkpoint_saver is not None and self.merged_taken and name == "llm" and len(parents) == 1:
+                        taken_ids = {item["message_id"] for item in self.merged_taken}
+                        checkpoint_merged_ids.update(message.id for message in output["messages"]
+                                                     if is_steer_message(message) and message.id in taken_ids)
                     # Guarded/skipped calls do not run BaseTool callbacks. Settle
                     # their canonical ToolMessages from the graph node output.
                     known = {slot["id"] for slot in tool_call_delta_slots}
@@ -582,16 +595,14 @@ class SessionInvokeStreamMixin:
                             continue
                         tool_status = "failed" if message.status == "error" else "completed"
                         if (message.name or "") in _REPORTING_TOOLS and tool_status == "completed":
-                            if message.name == "complete_task":
-                                reported_to_parent = True
-                            elif message.name == "send_message":
-                                slot = next((s for s in tool_call_delta_slots if s.get("id") == call_id), None)
-                                slot_args = slot.get("args") if isinstance(slot, dict) else None
-                                target_id = slot_args.get("session_id") if isinstance(slot_args, dict) else None
-                                if self.parent_id and (not target_id or target_id == self.parent_id):
-                                    reported_to_parent = True
-                                if self.origin_session_id and target_id == self.origin_session_id:
-                                    reported_to_origin = True
+                            from src.agent.session_turn_notice import note_native_report, resolve_message_target
+                            slot = next((s for s in tool_call_delta_slots if s.get("id") == call_id), None)
+                            slot_args = slot.get("args") if isinstance(slot, dict) else None
+                            target_id = slot_args.get("session_id") if isinstance(slot_args, dict) else None
+                            target_id = resolve_message_target(target_id, self.parent_id)
+                            reported_to_parent, reported_to_origin = note_native_report(
+                                self, message.name or "", target_id, reported_to_parent, reported_to_origin,
+                            )
                         await self._finish_tool_run(
                             event_callback=event_callback,
                             tool_name=message.name or "unknown", result=message_content_text(message.content),
@@ -657,6 +668,8 @@ class SessionInvokeStreamMixin:
                     pass
 
             # 返回空字符串，不抛出异常，让 ws_handlers 正常推送 chain_end
+            from src.agent.session_turn_notice import REASON_EXECUTION_LIMIT, notify_turn_failure
+            await notify_turn_failure(self, e, source=source, reason=REASON_EXECUTION_LIMIT, code="execution_limit")
             return ""
 
         except BadRequestError as e:
@@ -704,6 +717,8 @@ class SessionInvokeStreamMixin:
                         pass
 
                 # 返回空字符串，不抛出异常，让 ws_handlers 正常推送 chain_end
+                from src.agent.session_turn_notice import REASON_CONTENT_SAFETY, notify_turn_failure
+                await notify_turn_failure(self, e, source=source, reason=REASON_CONTENT_SAFETY, code="content_safety")
                 return ""
             else:
                 self._note_moderation_failure(e, streamed_model_parts)
@@ -772,6 +787,8 @@ class SessionInvokeStreamMixin:
                     pass
 
             # 返回空字符串，不抛出异常
+            from src.agent.session_turn_notice import REASON_CONTENT_FILTER, notify_turn_failure
+            await notify_turn_failure(self, e, source=source, reason=REASON_CONTENT_FILTER, code="content_filter")
             return ""
 
         except Exception as e:
@@ -830,7 +847,7 @@ class SessionInvokeStreamMixin:
         )
 
         if abort_triggered:
-            if not final_messages and not self.follow_ups_taken:
+            if not final_messages and not self.follow_ups_taken and not self.merged_taken:
                 # The graph may stop before its final state even though the
                 # record already contains output. Keep the prepared prefix
                 # and let native receipt settlement handle unconfirmed input.
@@ -902,7 +919,10 @@ class SessionInvokeStreamMixin:
         self._current_event_callback = None
 
         final_text = self.get_last_assistant_message()
-        if not abort_triggered and not self.pending_tool_resolutions:
+        if abort_triggered:
+            from src.agent.session_turn_notice import notify_turn_stopped
+            await notify_turn_stopped(self, source=source)
+        elif not self.pending_tool_resolutions:
             await self._route_unreported_native_text(
                 final_text,
                 reported_to_parent=reported_to_parent,

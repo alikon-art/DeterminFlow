@@ -21,6 +21,9 @@ from .executor_supervisor import WorkflowExecutorSupervisor
 
 POOL_STATE_VERSION = 1
 POOL_STATE_FILENAME = "workflow-executor-pool.json"
+# A retired member only has to exit; it never loads the session catalog, so its
+# lease wait does not follow the configurable startup limit.
+RETIRED_LEASE_TIMEOUT_SECONDS = 60.0
 RestartCallback = Callable[[ExecutorIdentity, ExecutorIdentity], Awaitable[None]]
 
 
@@ -207,7 +210,7 @@ class WorkflowExecutorPool:
                 lease = ExecutorProcessLease(
                     executor_lease_path(self.data_dir, executor_id)
                 )
-                await asyncio.to_thread(lease.acquire, self.startup_timeout)
+                await asyncio.to_thread(lease.acquire, RETIRED_LEASE_TIMEOUT_SECONDS)
                 self._retired_leases.append(lease)
             for executor_id in self.executor_ids:
                 supervisor = WorkflowExecutorSupervisor(

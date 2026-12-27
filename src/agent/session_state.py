@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from src.agent.input_receipt import unaccepted_input
 from src.agent.session_checkpoint import parse_checkpoint_kind, parse_checkpoint_reference
 from src.agent.session_history import stored_message_high_water
+from src.agent.session_merge import steer_source_fields
 from src.core.message_attachments import retain_message_attachments
 from src.core.portable_model_history import assistant_replay_metadata
 from src.core.turn_inputs import restore_user_message
@@ -53,6 +54,7 @@ def parse_failed_turns(raw: object) -> list[dict]:
                         if isinstance(steer.get("attachments"), list)
                         else []
                     ),
+                    **steer_source_fields(steer),
                 })
         raw_error = item.get("error")
         error = None
@@ -76,6 +78,8 @@ def parse_failed_turns(raw: object) -> list[dict]:
             "steers": steers,
             "error": error,
             "failed_at": failed_at,
+            **({"agent_source": deepcopy(item["agent_source"])}
+               if isinstance(item.get("agent_source"), dict) else {}),
         })
     return parsed[-MAX_FAILED_TURNS:]
 
@@ -213,6 +217,11 @@ class SessionStateMixin:
 
         if self.turn_failures:
             result["turn_failures"] = deepcopy(self.turn_failures)
+
+        if self.held_messages:
+            result["held_messages"] = deepcopy(self.held_messages)
+        if self.merged_taken:
+            result["merged_taken"] = deepcopy(self.merged_taken)
 
         if self.pending_tool_resolutions:
             result["pending_tool_resolutions"] = self.pending_tool_resolutions
@@ -391,12 +400,15 @@ class SessionStateMixin:
                     if isinstance(raw_failed_turn.get("model_id"), str)
                     else None,
                     "error": failed_error or deepcopy(session.last_error),
+                    **({"agent_source": deepcopy(raw_failed_turn["agent_source"])}
+                       if isinstance(raw_failed_turn.get("agent_source"), dict) else {}),
                 }
                 raw_steers = raw_failed_turn.get("steers")
                 if isinstance(raw_steers, list):
                     steers = [
                         {"message_id": item["message_id"], "content": item["content"],
-                         "attachments": deepcopy(item["attachments"]) if isinstance(item.get("attachments"), list) else []}
+                         "attachments": deepcopy(item["attachments"]) if isinstance(item.get("attachments"), list) else [],
+                         **steer_source_fields(item)}
                         for item in raw_steers if isinstance(item, dict)
                         and isinstance(item.get("message_id"), str) and isinstance(item.get("content"), str)
                     ]
@@ -413,6 +425,9 @@ class SessionStateMixin:
                     session.failed_turn.update(provider_turn_metadata(raw_failed_turn))
         session.failed_turns = parse_failed_turns(data.get("failed_turns"))
         session.turn_failures = parse_turn_failures(data.get("turn_failures"))
+        from src.agent.session_held import parse_held_messages
+        session.held_messages = parse_held_messages(data.get("held_messages"))
+        session._load_merged(data)
         session._llm_call_count = session.token_usage.get("llm_call_count", 0) if session.token_usage else 0
         # 恢复累计 token 数据（从磁盘恢复的 dict key 可能是 str，需要确保 int 类型）
         raw_cumulative = data.get("token_usage_cumulative", {})

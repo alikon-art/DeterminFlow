@@ -45,7 +45,8 @@ def provision_core_skills(skills_dir: Path) -> list[Path]:
         if target_hash != source_hash:
             temporary = target.with_name(target.name + ".tmp")
             try:
-                shutil.copy2(source, temporary)
+                # Contents only: a read-only release must not yield a read-only copy.
+                shutil.copyfile(source, temporary)
                 with temporary.open("r+b") as target_file:
                     os.fsync(target_file.fileno())
                 os.replace(temporary, target)

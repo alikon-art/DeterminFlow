@@ -219,6 +219,17 @@ installed on your computer:
 - When running from source, first [install the plugin](#install-plugins-when-running-from-source), then set
   `CLI_AGENT_SESSIONS_ENABLED=true` in `.env` and restart.
 
+### Browser
+
+The official
+[`browser`](https://github.com/alikon-art/DeterminFlow-Plugins/tree/main/plugins/browser)
+plugin lets an Agent use the real Chrome on your computer: open pages, read them, click, fill in forms, and take
+screenshots. The live view is in the 浏览器 (Browser) tab of the session's right pane, where you can take over at any time.
+
+- It supports macOS and 64-bit Windows and needs Chrome installed. On Windows, Edge works too.
+- The first time, click 下载 (Download) once in that tab to get the component it needs.
+- Browser data is kept in its own directory. Sign-ins persist there and your everyday Chrome is not affected.
+
 ### Community plugins
 
 Community submissions live in the separate
@@ -252,7 +263,7 @@ interface; Python, Node.js, and Git are not required.
 | macOS Apple Silicon (M-series) | `DeterminFlow_<version>_aarch64.dmg` | `DeterminFlow_<version>_aarch64-full.dmg` |
 | macOS Intel (since v2.0.1) | `DeterminFlow_<version>_x64.dmg` | `DeterminFlow_<version>_x64-full.dmg` |
 
-Core bundles no plugins. Full includes `bishu-novel`, `public-api`, and `cli-agents`. Use the first-run guide
+Core bundles no plugins. Full includes `bishu-novel`, `public-api`, `cli-agents`, and `browser`. Use the first-run guide
 to configure your own model API or try the public model service.
 
 The macOS app is ad-hoc signed and has not been notarized by Apple. Drag it into Applications.

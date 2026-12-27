@@ -5,11 +5,9 @@ import logging
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
-from src.agent.session_access import access_session
 from src.resources.policy import ResourceReadOnlyError
 from src.web.resource_metadata import with_resource_access
-
-from .api_route_support import _get_session_manager, web_principal
+from src.web.workspace_scope import workspace_of
 
 from .api_router import router
 
@@ -384,17 +382,7 @@ async def get_workspace_tree(session_id: str, request: Request):
 
     """获取 session 的 workspace 文件树"""
 
-    sm = _get_session_manager(request)
-
-    session = access_session(sm, session_id, principal=web_principal(request), check_entry=False)
-
-    if not session:
-
-        raise HTTPException(status_code=404, detail=f"未找到会话 {session_id}")
-
-    if not session.workspace_path:
-
-        raise HTTPException(status_code=400, detail=f"会话 {session_id} 没有 workspace")
+    session = workspace_of(request, session_id)
 
 
 
@@ -464,17 +452,7 @@ async def get_workspace_file(session_id: str, path: str, request: Request):
 
     """读取 workspace 中指定文件内容"""
 
-    sm = _get_session_manager(request)
-
-    session = access_session(sm, session_id, principal=web_principal(request), check_entry=False)
-
-    if not session:
-
-        raise HTTPException(status_code=404, detail=f"未找到会话 {session_id}")
-
-    if not session.workspace_path:
-
-        raise HTTPException(status_code=400, detail=f"会话 {session_id} 没有 workspace")
+    session = workspace_of(request, session_id)
 
 
 

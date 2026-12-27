@@ -1,35 +1,20 @@
-"""Uncommitted Git changes of a session's workspace for the chat workspace panel."""
+"""Uncommitted Git changes of a session's or project's workspace for the chat workspace panel."""
 from __future__ import annotations
 
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 
-from src.agent.session_access import access_session
 from src.core.execution.resolver import execution_environment_for_session
 from src.projects.git_changes import GitChangesError
-from src.web.principals import web_principal
+from src.web.workspace_scope import workspace_of
 
 router = APIRouter(prefix="/api", tags=["workspace"])
 
 
-def _session_of(request: Request, session_id: str):
-    session = access_session(
-        request.app.state.session_manager,
-        session_id,
-        principal=web_principal(request),
-        check_entry=False,
-    )
-    if not session:
-        raise HTTPException(status_code=404, detail=f"未找到会话 {session_id}")
-    if not session.workspace_path:
-        raise HTTPException(status_code=400, detail=f"会话 {session_id} 没有 workspace")
-    return session
-
-
 @router.get("/workspace/{session_id}/changes")
 async def get_workspace_changes(session_id: str, request: Request):
-    session = _session_of(request, session_id)
+    session = workspace_of(request, session_id)
     environment = execution_environment_for_session(session)
     try:
         return await environment.git_changes(session.workspace_path)
@@ -39,7 +24,7 @@ async def get_workspace_changes(session_id: str, request: Request):
 
 @router.get("/workspace/{session_id}/changes/diff")
 async def get_workspace_change_diff(session_id: str, path: str, request: Request):
-    session = _session_of(request, session_id)
+    session = workspace_of(request, session_id)
     workspace = session.workspace_path
     # Always confined to the workspace, whatever the agent tools' path sandbox setting is.
     root = Path(workspace).resolve()

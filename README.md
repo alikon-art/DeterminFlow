@@ -208,6 +208,16 @@ Core 不加载公益模型服务逻辑。
 - 是否符合各家的使用条款，由使用者自己负责。
 - 从源码运行时，先[安装插件](#从源码运行时安装插件)，再在 `.env` 中设置 `CLI_AGENT_SESSIONS_ENABLED=true` 并重启。
 
+### 浏览器
+
+官方插件
+[`browser`](https://github.com/alikon-art/DeterminFlow-Plugins/tree/main/plugins/browser)
+让 Agent 操作你电脑上真实的 Chrome：打开网页、读取内容、点击、填写和截图。画面显示在会话右侧栏的「浏览器」页签里，你可以随时接手。
+
+- 支持 macOS 和 64 位 Windows，需要已安装 Chrome；Windows 上也可以用 Edge。
+- 第一次使用时，在页签里点一次「下载」取得所需组件。
+- 浏览器数据单独存放，登录状态会保留，不影响你平时用的 Chrome。
+
 ### 社区插件
 
 社区投稿发布在独立仓库
@@ -236,7 +246,7 @@ Core 不加载公益模型服务逻辑。
 | macOS Apple Silicon（M 系列芯片） | `DeterminFlow_<版本号>_aarch64.dmg` | `DeterminFlow_<版本号>_aarch64-full.dmg` |
 | macOS Intel（v2.0.1 起） | `DeterminFlow_<版本号>_x64.dmg` | `DeterminFlow_<版本号>_x64-full.dmg` |
 
-Core 不捆绑插件；Full 预装 `bishu-novel`、`public-api` 和 `cli-agents`。
+Core 不捆绑插件；Full 预装 `bishu-novel`、`public-api`、`cli-agents` 和 `browser`。
 首次启动按引导配置自有模型 API，或选择公益模型体验。
 
 macOS 包采用 ad-hoc 签名，尚未经过 Apple 公证。将应用拖入“应用程序”后，若系统阻止打开，

@@ -24,10 +24,11 @@ INTERACTIVE_MAIN_ONLY_TOOLS: frozenset[str] = frozenset({
     "update_plan",
     "wrap_up",
     "dismiss_proposal",
+    "list_delegation_options",
 })
 
 SUB_SESSION_DISALLOWED_TOOLS: frozenset[str] = frozenset(
-    ALL_AGENT_DISALLOWED_TOOLS | {"check_main_progress"} | INTERACTIVE_MAIN_ONLY_TOOLS
+    ALL_AGENT_DISALLOWED_TOOLS | {"list_sessions", "get_session"} | INTERACTIVE_MAIN_ONLY_TOOLS
 )
 
 if TYPE_CHECKING:
@@ -36,6 +37,20 @@ if TYPE_CHECKING:
     from src.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _without_disallowed_session_views(tools, agent_type: str, agent_definition):
+    """Drop view tools named by a main template's disallowed list, including legacy names."""
+    from src.agent.definition import expand_legacy_session_view_names, get_agent_definition
+
+    definition = agent_definition if agent_definition is not None else get_agent_definition(agent_type)
+    raw = getattr(definition, "disallowed_tools", None) if definition is not None else None
+    if not isinstance(raw, list):
+        return tools
+    blocked = set(expand_legacy_session_view_names(raw) or []) & {"list_sessions", "get_session"}
+    if not blocked:
+        return tools
+    return [tool for tool in tools if tool.name not in blocked]
 
 
 class ToolAssembler:
@@ -82,7 +97,7 @@ class ToolAssembler:
         Args:
             agent_type: Agent 类型（如 "main", "subagent" 等）
             session_type: 会话类型（"main" 或 "sub"）；"sub" 一律剔除所有编排工具
-            interactive_sub: 是否为交互里派出的子代理；为真时剔除 ask_user
+            interactive_sub: 是否为交互里派出的子代理；为真时剔除 ask_user，并固定带 send_message
             **kwargs:
                 is_workflow_node: bool    # subagent — 是否注入 complete_node_task
                 agent_definition: AgentDefinition  # subagent — agent 配置
@@ -100,6 +115,11 @@ class ToolAssembler:
 
         if prompt_template == "main":
             tools = self._build_main(**kwargs)
+            # Main 模板不走 resolve_agent_tools。旧查看工具名若写在 disallowed_tools
+            # 里，这里只剔除映射后的 list_sessions 和 get_session。
+            tools = _without_disallowed_session_views(
+                tools, agent_type, kwargs.get("agent_definition"),
+            )
         elif prompt_template == "compressor":
             tools = []
         else:
@@ -119,6 +139,14 @@ class ToolAssembler:
             tools = [tool for tool in tools if tool.name not in INTERACTIVE_MAIN_ONLY_TOOLS]
         if interactive_sub or (session is not None and is_interactive_delegated_sub(session)):
             tools = [tool for tool in tools if tool.name != "ask_user"]
+            # 在白名单和黑名单之后加入，智能体定义去不掉它。工作流节点不走这里。
+            if (
+                prompt_template != "compressor"
+                and not kwargs.get("is_workflow_node", False)
+                and all(tool.name != "send_message" for tool in tools)
+            ):
+                from src.tools.communication_tools import create_send_message_tool
+                tools.append(create_send_message_tool(self._session_mgr))
         return tools
 
     def filter_terminal_tools(

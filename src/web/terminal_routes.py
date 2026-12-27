@@ -106,13 +106,13 @@ async def _receive(ws: WebSocket, terminal: Terminal, watcher: Watcher, session_
         if terminal.closing:
             continue
         root = _root(ws, session_id)
-        if root.id != terminal.root_session_id:
+        if root.id not in (terminal.root_session_id, terminal.handed_over_from):
             raise TerminalError(404, "终端不存在")
         match frame.get("type"):
             case "ping":
                 watcher.notify({"type": "pong"})
             case "input" if isinstance(frame.get("data"), str):
-                terminal_manager.write(root.id, terminal.id, frame["data"], controller="user")
+                terminal_manager.write(terminal.root_session_id, terminal.id, frame["data"], controller="user")
             case "resize":
                 cols, rows = frame.get("cols"), frame.get("rows")
                 validate_size(cols, rows)

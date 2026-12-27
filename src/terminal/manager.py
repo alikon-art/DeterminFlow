@@ -15,6 +15,8 @@ from src import config
 from src.agent.session_access import access_session
 from src.core.principal import OPERATOR, Principal
 from src.core.process_groups import finish_cleanup
+from src.projects.scope import is_project_scope, resolve_project_scope
+from src.projects.store import ProjectError
 from src.session_runtime.features import terminal_root_eligible
 from src.terminal.session import (
     DEFAULT_COLS, DEFAULT_ROWS, MAX_SIZE, CommandBoundary, Controller, Terminal, TerminalError, TextWindow, WritePosition,
@@ -49,6 +51,14 @@ class TerminalManager:
     def resolve_root(sessions, session_id: str, *, principal: Principal = OPERATOR) -> RootSession:
         if not config.terminal_enabled() or sessions is None or not session_id:
             raise TerminalError(404, "终端功能不可用")
+        if is_project_scope(session_id):
+            try:
+                scope = resolve_project_scope(session_id, principal=principal)
+            except ProjectError as error:
+                raise TerminalError(400, f"项目文件夹不可用：{error}") from error
+            if scope is None:
+                raise TerminalError(404, "项目不存在")
+            return RootSession(scope.id, scope.workspace_path, scope.execution_target)
         if session_id in sessions._storage_hold:
             raise TerminalError(404, "终端所属会话不可用")
         root_id = sessions._get_delegation_root(session_id)
@@ -243,6 +253,16 @@ class TerminalManager:
             if unexpected is not None:
                 raise unexpected
             raise TerminalError(409, "根会话的终端进程未能全部关闭") from expected
+
+    def hand_over(self, from_root: str, to_root: str) -> None:
+        """Move a project's terminals to the session its draft became; the shells keep running."""
+        moved = self.list(from_root)
+        for terminal in moved:
+            terminal.handed_over_from = from_root
+            terminal.root_session_id = to_root
+        if moved:
+            self._changed(from_root)
+            self._changed(to_root)
 
     def forget_root(self, root_id: str) -> None:
         terminals = self._by_root(root_id)

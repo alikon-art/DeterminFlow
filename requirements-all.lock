@@ -45,6 +45,7 @@ openai==2.44.0
 orjson==3.11.9
 ormsgpack==1.12.2
 packaging==26.2
+pillow==12.3.0
 pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
 pydantic==2.13.4
 pydantic-core==2.46.4

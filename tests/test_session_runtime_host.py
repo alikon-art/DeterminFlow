@@ -474,7 +474,8 @@ async def test_sub_routes_final_text_only_when_bridge_did_not_report(make_sessio
     assert await session.send_message("兜底汇报") == "兜底汇报"
     assert session.status == "completed"
     assert routed == [{
-        "from_session_id": session.session_id, "to_session_id": "parent", "content": "[子Agent 本轮结束] 兜底汇报",
+        "from_session_id": session.session_id, "to_session_id": "parent",
+        "content": "兜底汇报", "kind": "turn_end",
     }]
 
 

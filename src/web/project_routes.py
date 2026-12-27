@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from src.projects.files import LocalFileError, list_local_dir
+from src.projects.scope import project_scope_id
 from src.projects.store import Project, ProjectError, get_project_store, read_git_branch
 
 router = APIRouter(prefix="/api", tags=["projects"])
@@ -56,9 +57,14 @@ async def rename_project(project_id: str, body: RenameProjectRequest):
 
 @router.delete("/projects/{project_id}")
 async def remove_project(project_id: str):
-    """Forget the project; its folder and sessions are left untouched."""
-    if not get_project_store().remove(project_id):
-        raise HTTPException(status_code=404, detail="项目不存在")
+    """Forget the project and close the terminals its unsent draft left; its folder and sessions are left untouched."""
+    from src.terminal.manager import terminal_manager
+
+    scope_id = project_scope_id(project_id)
+    with terminal_manager.block_root(scope_id):
+        await terminal_manager.close_root(scope_id)
+        if not get_project_store().remove(project_id):
+            raise HTTPException(status_code=404, detail="项目不存在")
     return {"success": True}
 
 

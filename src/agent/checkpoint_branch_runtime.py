@@ -11,6 +11,7 @@ from src.agent.checkpoint_branch_access import (
 from src.agent.session_checkpoint import checkpoint_enabled, checkpoint_kind
 from src.agent.session_history import history_busy, history_cut, history_restriction, history_settled, restored_input, ForkHistory
 from src.config import terminal_enabled
+from src.core.tool_images import copy_record_images
 from src.core.turn_inputs import is_steer_entry, is_turn_start_entry
 from src.core.utils import is_visible_to_frontend
 
@@ -98,6 +99,7 @@ class CheckpointBranchRuntimeMixin:
         )
         if not result["success"]:
             return result
+        await copy_record_images(prefix, session_id, result["session_id"])
         return {"success": True, "session_id": result["session_id"], "reply": None,
                 "source_session_id": session_id, "source_message_id": message_id,
                 "workspace_inherited": True, **({"restored_input": draft} if draft is not None else {})}
@@ -352,6 +354,7 @@ class CheckpointBranchRuntimeMixin:
                 **({"target_session_id": session.session_id, "source_session_id": source.session_id,
                     "source_message_id": target["id"], "root_session_id": origin["root_session_id"],
                     "origin_kind": kind, "source_task_id": source.task_id, "source_position": "tail"} if at_end else {})) from error
+        await copy_record_images(session.record, source.session_id, session.session_id)
         self.register_runtime_session(session)
         result = {"success": True, "session_id": session.session_id, "reply": None,
                   **origin_summary(session), "tool_allowlist": allowed, "workspace_inherited": False,

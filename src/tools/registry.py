@@ -60,6 +60,12 @@ class ToolRegistry:
             return
 
         self._groups = data.get("groups", [])
+        from src.agent.definition import expand_legacy_session_view_names
+
+        for group in self._groups:
+            tool_ids = group.get("tool_ids")
+            if isinstance(tool_ids, list):
+                group["tool_ids"] = expand_legacy_session_view_names(tool_ids)
 
         for group in self._groups:
             group_id = group.get("id", "")
@@ -200,6 +206,11 @@ class ToolRegistry:
         if any(existing.get("id") == group_id for existing in self._groups):
             raise ValueError(f"工具分组注册冲突: {group_id}")
         registered = {**group, "owner": owner}
+        tool_ids = registered.get("tool_ids")
+        if isinstance(tool_ids, list):
+            from src.agent.definition import expand_legacy_session_view_names
+
+            registered["tool_ids"] = expand_legacy_session_view_names(tool_ids)
         for tool_name in registered.get("tool_ids", []):
             if tool_name in self._tool_group_map:
                 raise ValueError(f"工具分组映射冲突: {tool_name}")
@@ -598,7 +609,7 @@ def register_all_tool_factories(registry: ToolRegistry, *,
             factory=_make_coding_factory(tool.name),
         )
 
-    # ── 4. Session 工具（5 个：create_sub_session / check_sub_progress / ...）──
+    # ── 4. Session 工具（create_sub_session / list_sessions / get_session / ...）──
     from src.mcp.tool_adapter import create_session_tools
     session_tools = create_session_tools(session_manager, llm_client)
     for tool in session_tools:

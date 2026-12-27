@@ -49,8 +49,9 @@ metadata:
 | `available_for_sub_session` | 是否允许用户或主 Agent 创建该类型的子会话 |
 | `extension_options` | Plugin 提供的扩展配置；必须符合对应 Plugin 契约 |
 
-所有 Sub Agent 都会先应用全局禁用列表。目前 `create_sub_session`、
-`check_sub_progress` 与 `delete_session` 不会因 `tools=['*']` 而重新获得。
+所有 Sub Agent 都会先应用全局禁用列表。目前 `create_sub_session` 与
+`delete_session` 不会因 `tools=['*']` 而重新获得。`list_sessions` 与
+`get_session` 不在全局禁用列表里；子会话在装配时被剔除，调用时也会被拒绝。
 
 ## 操作面
 

@@ -82,12 +82,22 @@ class SessionInboxMixin:
 
     def clear_pending_inbox(self) -> int:
         """清空待消费的 inbox 消息，但保持队列打开、不删界面待发消息（供 stop_session 用）。"""
+        # stop_session 会先清队列再中止本轮。界面上的中止不会走这里，所以仍要通知。
+        self._turn_stopped_by_tool = True
         cleared = 0
         while not self.inbox.empty():
             message = self.inbox.get_nowait()
             if message.result_future is not None and not message.result_future.done():
                 message.result_future.cancel()
             self.inbox.task_done()
+            cleared += 1
+        # 已出队、还在等锁的那条也作废。消费者拿到锁后比对代次再丢弃。
+        self._inbox_generation += 1
+        waiting = self._inbox_waiting_message
+        if waiting is not None:
+            self._inbox_waiting_message = None
+            if waiting.result_future is not None and not waiting.result_future.done():
+                waiting.result_future.cancel()
             cleared += 1
         return cleared
 
@@ -114,6 +124,8 @@ class SessionInboxMixin:
             ref = getattr(self, "session_checkpoint", None) or {}
             if ref.get("thread_id") and not ref.get("abandoned") and not result_saved(self):
                 return "checkpoint_pending"
+            if self._merge_reconciling:
+                return "merge_reconciling"
         if self._pending_approval_event() is not None:
             return "approval_pending"
         return None
@@ -200,6 +212,8 @@ class SessionInboxMixin:
                 except Exception as e:
 
                     self._logger.error(f"消费消息失败: {e}", exc_info=True)
+                    from src.agent.session_turn_notice import notify_turn_failure
+                    await notify_turn_failure(self, e, source=getattr(msg, "source", None))
 
                     if msg.result_future and not msg.result_future.done():
 
@@ -213,6 +227,8 @@ class SessionInboxMixin:
                         and (current is None or not current.cancelling())
                     ):
                         self._logger.info("会话 %s 本轮被中止，消费循环继续待命", self.session_id)
+                        from src.agent.session_turn_notice import notify_turn_stopped
+                        await notify_turn_stopped(self, source=getattr(msg, "source", None))
                         if msg.result_future is not None and not msg.result_future.done():
                             msg.result_future.set_result("")
                     else:
@@ -308,11 +324,16 @@ class SessionInboxMixin:
         elif self._termination_requested:
             raise RuntimeError(f"Session {self.session_id} 已终止，无法继续执行")
 
+        if not await self._prepare_merge_turn():
+            from src.agent.checkpoint_storage import CheckpointUnavailableError
+            raise CheckpointUnavailableError("上一轮并入的会话间消息还在对账")
         self._refresh_invocation_checkpoint()
         from src.agent.checkpoint_native_turns import requested_recipient, turn_recipient
         self._invocation_recipient = requested_recipient(self, checkpoint_recipient or turn_recipient(self))
         self._abort_requested = False
         self._abort_event.clear()
+        from src.agent.session_turn_notice import reset_turn_notice_state
+        reset_turn_notice_state(self)
         # 每次模型调用都会等它。换新的而不是 clear()，避免绑在上一轮的事件循环上。
         self._model_wait_abort_event = asyncio.Event()
         self._turn_deferred_input_question = None
@@ -320,6 +341,7 @@ class SessionInboxMixin:
         self._turn_wrap_up_recap = None
         self._turn_failure_tool_started = False
         self._turn_interrupted = False
+        self._turn_outcome = {"rolled_back": False}
         self._resumed_checkpoint_turn_id = None
         self._invocation_active = True
         turn_activity.invocation_started(self)
@@ -341,11 +363,17 @@ class SessionInboxMixin:
             if queued_input:
                 await settle_checkpoint_cleanup(self._settle_starting_follow_up())
             rejected_input = ((queued_input and self._invocation_input_entry is None)
-                              or self._follow_up_reconciling or self._reject_preparing_input())
+                              or self._follow_up_reconciling or self._merge_reconciling or self._reject_preparing_input())
+            from src.agent.session_held import mark_turn_rolled_back, note_shutdown_interrupt
+            if rejected_input and not (self._follow_up_reconciling or self._merge_reconciling):
+                mark_turn_rolled_back(self)
             if not self.checkpoint_stopping and not rejected_input:
                 if not await self._preserve_cancelled_checkpoint():
+                    mark_turn_rolled_back(self)
                     self._restore_invocation_checkpoint()
                     await self.abandon_checkpoint()
+                elif self.current_input_not_received_error() is not None:
+                    mark_turn_rolled_back(self)
                 if self._abort_requested and not self._termination_requested:
                     self.status = "running" if self.session_type == "main" else "completed"
             else:
@@ -355,6 +383,7 @@ class SessionInboxMixin:
                     self.status = "running" if self._supports_interactive_main_recovery() else "error"
             self._current_event_callback = None
             self.updated_at = datetime.now(timezone.utc).isoformat()
+            note_shutdown_interrupt(self)
             try:
                 await asyncio.shield(self.async_save())
             except Exception:
@@ -365,6 +394,9 @@ class SessionInboxMixin:
             self._close_follow_up_receipt()
             await self._settle_starting_follow_up()
             if self._reject_preparing_input():
+                if self._abort_requested:
+                    from src.agent.session_held import mark_turn_rolled_back
+                    mark_turn_rolled_back(self)
                 rejected = InputNotReceivedError(self._invocation_input_entry["id"])
                 message = self._record_terminal_error(rejected)
                 self.status = "running" if self._supports_interactive_main_recovery() else "error"
@@ -389,6 +421,12 @@ class SessionInboxMixin:
                     await events(self._terminal_error_event(
                         message, session_status=self.status, **self._turn_failure_event_fields(),
                     ))
+            if delegated:
+                # 关停会先封住 CLI 宿主，运行中的一轮以异常结束，不走取消路径。
+                from src.agent.session_held import note_shutdown_interrupt
+                from src.session_runtime.errors import RuntimeUnavailableError
+                if isinstance(error, RuntimeUnavailableError):
+                    note_shutdown_interrupt(self)
             raise
         finally:
             if getattr(self, "_checkpoint_run", None) is not None:
@@ -434,11 +472,26 @@ class SessionInboxMixin:
         recipient = requested_recipient(self, msg.checkpoint_recipient)
         error = None
         deferred = False
+        generation = self._inbox_generation
+        self._inbox_waiting_message = msg
         try:
             async with self._invocation_lock_scope():
+                if not msg.merged and generation == self._inbox_generation:
+                    # 期间仍算等待：stop_session 能清掉触发这一轮的消息。
+                    await self._deliver_held_to_delegate()
+                self._inbox_waiting_message = None
+                if msg.merged or generation != self._inbox_generation:
+                    # 等锁期间已并入别的回合，或被 stop_session 清掉。不能再执行，也不能放回队列。
+                    deferred = True
+                    return ""
                 if self._inbox_block_reason() is not None:
                     deferred = True
                     raise _InboxDeferred()
+                if not await self._prepare_merge_turn():
+                    deferred = True
+                    raise _InboxDeferred()
+                from src.agent.session_held import agent_turn_input
+                self._turn_agent_input = agent_turn_input(msg)
                 async with self._locked_invocation_scope(msg.event_callback, checkpoint_recipient=recipient) as callback:
                     return await self._invoke_graph(
                         content=msg.content,
@@ -446,6 +499,7 @@ class SessionInboxMixin:
                         max_rounds=msg.max_rounds,
                         source=msg.source,
                         source_name=msg.source_name,
+                        agent_source=msg.agent_source,
                     )
         except _InboxDeferred:
             raise
@@ -453,6 +507,9 @@ class SessionInboxMixin:
             error = exc
             raise
         finally:
+            if self._inbox_waiting_message is msg:
+                self._inbox_waiting_message = None
+            self._turn_agent_input = None
             if not deferred and recipient["kind"] == "workflow":
                 from src.workflow.checkpoint_results import notify_auto_completion
                 notify_auto_completion(self, exception=error)

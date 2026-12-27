@@ -366,11 +366,12 @@ def test_abort_before_the_request_sends_nothing(monkeypatch, tmp_path, backend):
         async with runtime(monkeypatch, tmp_path, backend):
             session, model = _held_session()
 
-            async def abort_at_the_last_step(*args, **kwargs):
+            async def abort_at_the_last_step(messages, **kwargs):
                 await session.abort()
-                return await run_unless_aborted(*args, **kwargs)
+                return messages
 
-            monkeypatch.setattr("src.core.model_step_retry.run_unless_aborted", abort_at_the_last_step)
+            monkeypatch.setattr(
+                "src.core.image_delivery.hydrate_images_for_request", abort_at_the_last_step)
 
             async def unexpected(*args, **kwargs):
                 raise AssertionError("request must not be sent")

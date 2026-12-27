@@ -484,7 +484,7 @@
     },
     {
       "path": "tests/test_session_index_pending.py",
-      "sha256": "82e5881e5957bdf1a8818840734345b34e1ace1013a9d1a92623797efff0d5b0",
+      "sha256": "0cfb7a2b31dfeea7cc46e56f0852ccfd9720f6016e8296490754de6f32523551",
       "reason": "Explicit DatabaseSettings/backend fixtures, injected SQL stores, or offline namespace/source fixtures own index configuration."
     },
     {
@@ -609,7 +609,7 @@
     },
     {
       "path": "tests/test_workflow_recovery_timeout.py",
-      "sha256": "c730afeca729070feb569a8c3a580d83bd838963e6189582e57318c067cb8387",
+      "sha256": "0a62a2edfbe916a99a08184d2e252d9179f48c61f5a1a15dee67a9e08e6a1e6b",
       "reason": "Workflow data/policy/ScriptNode or fake-manager contracts do not execute an AgentSession native graph."
     },
     {

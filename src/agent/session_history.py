@@ -84,7 +84,7 @@ def stored_message_high_water(data: dict) -> int:
                 ids = (*ids, *ids.values())
             if isinstance(ids, (list, tuple)):
                 high_water = max(high_water, max((message_id_number(mid) or 0 for mid in ids), default=0))
-    for key in ("follow_ups", "follow_ups_taken"):
+    for key in ("follow_ups", "follow_ups_taken", "merged_taken"):
         items = data.get(key)
         if isinstance(items, list):
             high_water = max(high_water, max((

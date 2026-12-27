@@ -30,6 +30,14 @@ class ExtensionHeaderStatus:
 
 
 @dataclass(frozen=True)
+class ExtensionRightPane:
+    """A tab in the session right pane that shows the extension's page."""
+
+    label: str
+    icon: str = ""
+
+
+@dataclass(frozen=True)
 class ExtensionManifest:
     """Declarative identity and compatibility metadata for an extension."""
 
@@ -53,6 +61,7 @@ class ExtensionManifest:
     settings_description: str = ""
     settings_order: int | None = None
     settings_section_id: str = ""
+    right_pane: ExtensionRightPane | None = None
 
 
 @dataclass

@@ -313,7 +313,7 @@ def test_cli_bridge_advertises_no_terminal_tool_without_group_config(setup):
     h = setup
     from src.mcp.tool_adapter import create_session_tools
 
-    allowed = next(tool for tool in create_session_tools(h.sessions) if tool.name == "check_main_progress")
+    allowed = next(tool for tool in create_session_tools(h.sessions) if tool.name == "list_sessions")
     session = AgentSession(session_id="cli-visible", session_type="sub")
     from src.session_runtime.host import SessionHost
 
@@ -330,7 +330,7 @@ def test_cli_bridge_advertises_no_terminal_tool_without_group_config(setup):
         with TestClient(app, client=("127.0.0.1", 40000)) as client:
             response = client.get("/api/cli-bridge/tools", headers={"Authorization": f"Bearer {token}"})
             assert response.status_code == 200
-            assert [spec["name"] for spec in response.json()["tools"]] == ["check_main_progress"]
+            assert [spec["name"] for spec in response.json()["tools"]] == ["list_sessions"]
     finally:
         session_tokens.revoke(session.session_id)
 

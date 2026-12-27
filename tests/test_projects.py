@@ -188,3 +188,23 @@ def test_registering_a_main_session_keeps_its_project_folder(tmp_path):
     assert in_project.workspace_path == str(project)
     assert not (managed / in_project.session_id).exists()
     assert plain.workspace_path == str(managed / plain.session_id)
+
+
+def test_a_draft_reads_its_projects_files_through_the_workspace_routes(store, tmp_path):
+    from src.web import api_routes, workspace_changes_routes
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    (folder / "a.txt").write_text("hello\n")
+    base = f"/api/workspace/project:{store.add(str(folder)).id}"
+    app = FastAPI()
+    app.state.session_manager = SimpleNamespace(get_session=lambda _id: None)
+    app.include_router(api_routes.router)
+    app.include_router(workspace_changes_routes.router)
+    client = TestClient(app)
+    assert client.get(f"{base}/tree").json()["entries"] == [{"path": "a.txt", "type": "file"}]
+    assert client.get(f"{base}/file", params={"path": "a.txt"}).json()["content"] == "hello\n"
+    assert client.get(f"{base}/changes").json()["repository"] is False
+    assert client.get(f"{base}/changes/diff", params={"path": "../outside.txt"}).status_code == 403
+    assert client.get("/api/workspace/project:missing/tree").status_code == 404
+    folder.rename(tmp_path / "moved")
+    assert client.get(f"{base}/tree").status_code == 400

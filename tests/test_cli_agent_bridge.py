@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.tools import StructuredTool
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from src.agent.session import AgentSession
@@ -28,8 +31,11 @@ from src.cli_agent.tool_bridge_policy import (
     describe_bridged_tool,
     tool_prompt_lines,
 )
+from src.core.tool_images import parse_tool_image_ref
+from src.extension_api import TOOLS_IMAGES, tool_image_result
 from src.session.context import get_session_context
 from src.session_runtime.host import SessionHost
+from tests.session_runtime_fixture import fixture_registry
 
 
 class EchoArgs(BaseModel):
@@ -328,3 +334,185 @@ def test_bridge_routes_follow_the_cli_switch(monkeypatch, enabled):
     monkeypatch.setattr(config, "CLI_AGENT_SESSIONS_ENABLED", enabled)
     status = TestClient(create_app()).get("/api/cli-bridge/tools").status_code
     assert (status != 404) is enabled
+
+
+def _picture(color: str, size=(40, 30)) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", size, color).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def image_session(tmp_path, monkeypatch):
+    """带截图工具的 CLI 会话。shots 依次给出每次截图的图片和说明，run 是运行时执行的一轮。"""
+    monkeypatch.setattr("src.agent.session.SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("src.config.CLI_SESSIONS_DIR", tmp_path / "cli-sessions")
+    monkeypatch.setattr("src.config.CLI_AGENT_IDLE_UNLOAD_SECONDS", 0)
+    monkeypatch.setattr("src.config.DATA_DIR", tmp_path / "data")
+    # 账号和模型的可用性检查由 test_cli_agent_gates.py 覆盖。
+    monkeypatch.setattr("src.session_runtime.host.check_attachment", lambda *_args: None)
+    shots: list[tuple[bytes, str]] = []
+
+    async def screenshot() -> dict:
+        return await tool_image_result(shots[0][0], text=shots.pop(0)[1])
+
+    async def stored() -> str:
+        return shots.pop(0)
+
+    def make(*capabilities, run=None, session_id="cli-shots"):
+        session = AgentSession(session_id=session_id, session_type="main", agent_type="t", workspace_path=str(tmp_path))
+        host = SessionHost(session, append_prompt="", workspace_path=str(tmp_path),
+                           runtime_registry=fixture_registry(capabilities=frozenset(capabilities)))
+        runtime = SimpleNamespace(run_turn=lambda _content: run(host))
+        tools = [StructuredTool.from_function(coroutine=screenshot, name="browser_screenshot", description="截图"),
+                 StructuredTool.from_function(coroutine=stored, name="stored", description="原样返回")]
+        session.attach_delegate_runtime(runtime, host=host, tools=tools, kind="cli_fixture")
+        app = FastAPI()
+        app.include_router(router)
+        app.state.session_manager = SimpleNamespace(sessions={session.session_id: session})
+        token_path = tmp_path / "token"
+
+        async def call(name="browser_screenshot"):
+            """新版 bridge_server 经真实入口调用一次，返回 MCP 结果和 /call 的原始返回。"""
+            token_path.write_text(session_tokens.issue(session.session_id), encoding="utf-8")
+            replies = []
+
+            async def keep(response):
+                await response.aread()
+                replies.append(response.json())
+
+            transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 40000))
+            async with httpx.AsyncClient(transport=transport, event_hooks={"response": [keep]}) as client:
+                result = await bridge_server.call_remote(
+                    client, name, {}, url="http://test/api/cli-bridge", token_path=str(token_path))
+            return result, replies[0]
+
+        return SimpleNamespace(session=session, host=host, call=call)
+
+    yield SimpleNamespace(make=make, shots=shots, images=tmp_path / "data" / "tool-images")
+    session_tokens.revoke("cli-shots")
+    session_tokens.revoke("other")
+
+
+def test_bridge_sends_images_after_the_text_only_when_the_runtime_accepts_them(image_session):
+    image, wide = _picture("red"), _picture("blue", (2000, 100))
+
+    async def scenario():
+        cli = image_session.make(TOOLS_IMAGES)
+        image_session.shots.extend([(image, "首页"), (wide, "长图")])
+        result, reply = await cli.call()
+        assert [part.type for part in result.content] == ["text", "image"] and result.isError is False
+        text, picture = result.content
+        assert (base64.b64decode(picture.data), picture.mimeType) == (image, "image/jpeg")
+        # 旧版 bridge_server 只读 content 和 is_error。
+        assert reply["content"] == text.text and reply["is_error"] is False
+        ref = parse_tool_image_ref(text.text)
+        assert ref["size"] == len(image) and picture.data not in text.text
+        # 过大的图与原生会话一样先转换。
+        converted = (await cli.call())[0].content[1]
+        assert Image.open(BytesIO(base64.b64decode(converted.data))).size == (1600, 80)
+
+        # 别的会话的引用、已清理的图片、没有声明能力的运行时：只有原样的文字。
+        for session in (image_session.make(TOOLS_IMAGES, session_id="other"), image_session.make()):
+            image_session.shots.append(text.text)
+            result, reply = await session.call("stored")
+            assert [part.text for part in result.content] == [text.text] and "images" not in reply
+        cli = image_session.make(TOOLS_IMAGES)
+        (image_session.images / "cli-shots" / ref["sha256"]).unlink()
+        image_session.shots.append(text.text)
+        result, reply = await cli.call("stored")
+        assert [part.text for part in result.content] == [text.text] and "images" not in reply
+
+        image_session.shots.append((image, "首页"))
+        refused = (await image_session.make().call())[0].content
+        assert json.loads(refused[0].text)["error"]["reason"] == "tool_image_unsupported_runtime" and len(refused) == 1
+
+    asyncio.run(scenario())
+
+
+def test_core_restores_the_result_text_a_cli_drops_for_images(image_session):
+    success = '{"success": true}'
+    failure = json.dumps({"ok": False, "error": {"code": "unavailable", "reason": "busy", "message": "忙", "retry": "stop"}})
+    turns, events, delivered = [], [], []
+
+    async def shoot(cli, color, text=""):
+        image_session.shots.append((_picture(color), text))
+        delivered.append((await cli.call())[0].content[0].text)
+        return delivered[-1]
+
+    async def report(host, call_id, text, *, name="browser_screenshot", status="completed"):
+        """与适配代码一样，事件截到 2000 字符，记录写全文。"""
+        await host.emit({"type": "tool_end", "name": name, "run_id": call_id, "status": status, "result": text[:2000]})
+        await host.append_projection({"type": "tool", "content": text, "name": name,
+                                      "tool_call_id": call_id, "tool_status": status})
+
+    async def run(host):
+        return await turns.pop(0)(host)
+
+    async def collect(event):
+        if event["type"] == "tool_end":
+            events.append((event["run_id"], event["result"]))
+
+    async def scenario():
+        cli = image_session.make(TOOLS_IMAGES, run=run)
+
+        async def dropped(host):
+            first = await shoot(cli, "red", '引号"和换行\n' * 1000)
+            second = await shoot(cli, "blue")
+            await report(host, "other-tool", success, name="browser_click")
+            await report(host, "denied", "用户拒绝", status="failed")
+            await report(host, "busy", failure)
+            await report(host, "c1", success)
+            await report(host, "c2", success)
+            await report(host, "c3", success)
+            assert events == [("other-tool", success), ("denied", "用户拒绝"), ("busy", failure),
+                              ("c1", first), ("c2", second), ("c3", success)]
+            return "好"
+
+        async def kept(host):
+            # 两次截图倒序带回引用，各自消掉自己那条；之后缺文字的才是第三次。
+            first, second, third = [await shoot(cli, color) for color in ("red", "blue", "green")]
+            await report(host, "k2", second)
+            await report(host, "k1", first)
+            await report(host, "k3", success)
+            assert events[-3:] == [("k2", second), ("k1", first), ("k3", third)]
+            return "好"
+
+        async def failed(_host):
+            await shoot(cli, "red")
+            raise RuntimeError("CLI 退出")
+
+        async def interrupted(_host):
+            await shoot(cli, "red")
+            cli.session._abort_requested = True
+            raise asyncio.CancelledError
+
+        async def left_over(_host):
+            await shoot(cli, "red")
+            return "好"
+
+        async def clean(host):
+            await report(host, f"n{len(events)}", success)
+            assert events[-1][1] == success
+            return "好"
+
+        turns.extend([dropped, kept])
+        for _ in range(2):
+            await cli.session.send_message("截图", event_callback=collect)
+        for ending in (failed, interrupted, left_over):
+            turns.append(ending)
+            try:
+                await cli.session.send_message("截图", event_callback=collect)
+            except RuntimeError:
+                assert ending is failed
+            turns.append(clean)
+            await cli.session.send_message("继续", event_callback=collect)
+        assert turns == [] and len(events) == 12
+
+        recorded = [(entry["tool_call_id"], entry["content"]) for entry in cli.session.record if entry["type"] == "tool"]
+        assert recorded == events
+        assert all(parse_tool_image_ref(text) for text in delivered)
+        saved = json.dumps(cli.session.to_dict(), ensure_ascii=False, default=str)
+        assert all(base64.b64encode(_picture(color)).decode()[-60:] not in saved for color in ("red", "blue", "green"))
+
+    asyncio.run(scenario())

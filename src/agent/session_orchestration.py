@@ -457,13 +457,30 @@ async def start_originated_session(
                 "message": routed.get("message", "新会话首轮消息投递失败"),
             }
 
+        from src.agent.definition import get_agent_definition
+        from src.agent.session_creation_facts import (
+            originated_model_source,
+            rewritten_reasoning_effort,
+            session_creation_fields,
+        )
+        caller = validated["caller"]
+        agent_def = get_agent_definition(new_session.agent_type)
+        stored_effort = (new_session.model_params or {}).get("reasoning_effort")
         result: dict[str, Any] = {
             "success": True,
-            "session_id": new_session.session_id,
-            "title": new_session.display_title,
             "workspace_mode": new_session.workspace_mode,
             "workspace_path": new_session.workspace_path,
             "message": f"已启动新会话 {new_session.session_id}（{new_session.display_title}）",
+            **session_creation_fields(
+                new_session,
+                model_source=originated_model_source(
+                    explicit_model=model,
+                    agent_type=agent_type,
+                    agent_def=agent_def,
+                    caller=caller,
+                ),
+                requested_reasoning_effort=rewritten_reasoning_effort(reasoning_effort, stored_effort),
+            ),
         }
         if new_session.workspace_mode == "worktree":
             result["git_branch"] = new_session.git_branch

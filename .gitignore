@@ -46,10 +46,7 @@ web/dist/
 
 # Desktop build output
 desktop/generated/
-desktop/node_modules/
 desktop/runtime/
-desktop/src-tauri/target/
-desktop/src-tauri/gen/
 desktop/.build/
 
 # OS

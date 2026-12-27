@@ -51,8 +51,8 @@ from src.web.api_routes import router as api_router
 
 ORCHESTRATION_TOOLS = frozenset({
     "create_sub_session",
-    "check_sub_progress",
-    "check_main_progress",
+    "list_sessions",
+    "get_session",
     "get_session_messages",
     "delete_session",
     "start_session",

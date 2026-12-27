@@ -46,6 +46,8 @@ def restore_user_message(entry: Mapping, content: str | list) -> HumanMessage:
         kwargs["input_receipt"] = deepcopy(entry["input_receipt"])
     if entry.get("source"):
         kwargs["source"] = entry["source"]
+    if isinstance(entry.get("agent_source"), dict):
+        kwargs["agent_source"] = deepcopy(entry["agent_source"])
     if injection_meta:
         kwargs["injection_meta"] = deepcopy(injection_meta)
     if steer or injection_meta:

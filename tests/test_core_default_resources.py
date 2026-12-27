@@ -55,6 +55,23 @@ def test_provision_core_skills_flushes_through_writable_descriptors(tmp_path: Pa
     assert len(flushed) == len(created)
 
 
+def test_provision_core_skills_syncs_from_read_only_release(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "defaults" / "skills" / "example" / "SKILL.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("version two", encoding="utf-8")
+    source.chmod(0o400)
+    target = tmp_path / "skills" / "example" / "SKILL.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("version one", encoding="utf-8")
+    target.chmod(0o400)
+    monkeypatch.setattr(default_resources, "DEFAULT_RESOURCES_DIR", tmp_path / "defaults")
+
+    assert provision_core_skills(tmp_path / "skills") == [target]
+    assert target.read_text(encoding="utf-8") == "version two"
+    # Checked by mode as well: root in CI may open read-only files for writing.
+    assert target.stat().st_mode & 0o200
+
+
 def test_provision_core_skills_overwrites_managed_runtime_copy(tmp_path: Path) -> None:
     target = tmp_path / "skills" / "workflow-guide" / "SKILL.md"
     target.parent.mkdir(parents=True)

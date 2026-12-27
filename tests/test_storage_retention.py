@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -405,6 +406,9 @@ def test_delete_alone_removes_live_units_and_expired_archives(root, monkeypatch)
     _archive(root, packed)
     live = _whole_task(root, "task-live", stamp=ANCIENT)
     kept = _whole_task(root, "task-kept", stamp=OLD)
+    images = [root.data_dir / "tool-images" / name for name in ("task-live-a", "task-kept-a")]
+    for directory in images:
+        directory.mkdir(parents=True)
     service, _manager, _forgotten = _service(root, monkeypatch, workflow_auto_delete=True, workflow_delete_days=30)
 
     result = asyncio.run(service.run_once(trigger="schedule"))
@@ -412,6 +416,7 @@ def test_delete_alone_removes_live_units_and_expired_archives(root, monkeypatch)
     assert (result["archived"], result["deleted"]) == (0, 2)
     assert not any(path.exists() for path in live)
     assert all(path.exists() for path in kept)
+    assert [directory.exists() for directory in images] == [False, True]
     assert list_archives(root.archive_dir) == []
 
 
@@ -433,6 +438,79 @@ def test_a_loaded_session_or_a_draining_runtime_stops_the_pass(root, monkeypatch
     monkeypatch.setattr(service_module, "ensure_accepting_user_turns", draining)
     assert asyncio.run(service.run_once(trigger="schedule"))["status"] == "draining"
     assert all(path.exists() for path in originals)
+
+
+def _after_each_unit(service, monkeypatch, react) -> None:
+    """Call ``react`` whenever a live unit or an archive has been handled."""
+    for name in ("_remove_live_unit", "_delete_archive"):
+        original = getattr(service, name)
+
+        async def handle(*args, _original=original, **kwargs):
+            outcome = await _original(*args, **kwargs)
+            react()
+            return outcome
+
+        monkeypatch.setattr(service, name, handle)
+
+
+@pytest.mark.parametrize("cause", ["draining", "stopping"])
+@pytest.mark.parametrize("action", ["archive", "delete", "delete_archived"])
+def test_a_pass_under_way_ends_between_units_when_the_runtime_drains_or_stops(root, monkeypatch, action, cause):
+    tasks = [_whole_task(root, f"task-{index}", stamp=ANCIENT) for index in range(3)]
+    if action == "delete_archived":
+        for unit in _discover(root)[0]:
+            _archive(root, unit)
+    settings = {"workflow_auto_archive": True} if action == "archive" else {"workflow_auto_delete": True}
+    service, _manager, _forgotten = _service(root, monkeypatch, **settings)
+    draining = asyncio.Event()
+    signal = service._stop_event if cause == "stopping" else draining
+
+    def accepting():
+        if draining.is_set():
+            raise RuntimeDraining(5)
+
+    monkeypatch.setattr(service_module, "ensure_accepting_user_turns", accepting)
+    with monkeypatch.context() as first_pass:
+        _after_each_unit(service, first_pass, signal.set)
+        result = asyncio.run(service.run_once(trigger="schedule"))
+
+    assert (result["status"], result["errors"]) == ("interrupted", 0)
+    assert result["archived"] + result["deleted"] == 1
+    if action == "delete_archived":
+        assert len(list_archives(root.archive_dir)) == 2
+    else:
+        assert [all(path.exists() for path in task) for task in tasks] == [False, True, True]
+        assert not any(path.exists() for path in tasks[0])
+    assert service._read_last_run()["status"] == "interrupted"
+
+    # The units left behind are taken up once the runtime accepts work again.
+    signal.clear()
+    result = asyncio.run(service.run_once(trigger="schedule"))
+    assert (result["status"], result["archived"] + result["deleted"]) == ("ok", 2)
+
+
+def test_one_pass_handles_up_to_two_thousand_units_and_reads_the_sessions_once(root, monkeypatch):
+    service, _manager, _forgotten = _service(root, monkeypatch, workflow_auto_archive=True)
+    units = [SimpleNamespace(unit_id=f"wf.wf-novel.task-{index}") for index in range(2001)]
+    snapshots: list[bool] = []
+    handled: list[str] = []
+
+    async def discover(*_args, **_kwargs):
+        return units, Counter()
+
+    async def handle(unit, *_args, **_kwargs):
+        handled.append(unit.unit_id)
+        return {"unit_id": unit.unit_id}
+
+    monkeypatch.setattr(service, "_snapshot", lambda chat: snapshots.append(chat) or ([], frozenset(), []))
+    monkeypatch.setattr(service, "_discover", discover)
+    monkeypatch.setattr(service, "_remove_live_unit", handle)
+
+    result = asyncio.run(service.run_once(trigger="schedule"))
+
+    assert (result["status"], result["archived"]) == ("ok", 2000)
+    assert handled == [unit.unit_id for unit in units[:2000]]
+    assert snapshots == [False]
 
 
 def test_settings_reject_unsafe_values_and_an_unreadable_file_stays_off(tmp_path):

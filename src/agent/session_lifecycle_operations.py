@@ -644,6 +644,9 @@ class SessionLifecycleOperationsMixin:
 
         self._runtime_shutting_down = True
         for session in list(self.sessions.values()):
+            session.hold_queued_messages()
+            await session.stop_merge_reconciliation()
+        for session in list(self.sessions.values()):
             await session.stop_follow_up_tasks()
         for session in list(self.sessions.values()):
             if session._delegate_host is not None:
@@ -666,8 +669,8 @@ class SessionLifecycleOperationsMixin:
             if session.session_type == "main" and session.record:
                 await self._notify_session_end(session)
             await session.stop_consumer()
-            if session.status in {"running", "streaming"}:
-                session.status = "error"
+            from src.agent.session_held import shutdown_status
+            session.status = shutdown_status(session)
             await session.async_save(force=True)
 
         # Keep failed saves registered for the persistence manager's final flush.

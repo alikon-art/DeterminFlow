@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -114,8 +114,9 @@ def test_sub_session_with_main_template_strips_orchestration_tools_and_delegatio
             assert "多任务管理" not in sub_session.system_prompt
             assert "合理设置子会话任务粒度" not in sub_session.system_prompt
             assert "create_sub_session" not in sub_session.system_prompt
-            assert "check_main_progress" not in ALL_AGENT_DISALLOWED_TOOLS
-            assert (ORCHESTRATION_TOOLS - {"check_main_progress"}).issubset(ALL_AGENT_DISALLOWED_TOOLS)
+            view_tools = {"list_sessions", "get_session"}
+            assert view_tools.isdisjoint(ALL_AGENT_DISALLOWED_TOOLS)
+            assert (ORCHESTRATION_TOOLS - view_tools).issubset(ALL_AGENT_DISALLOWED_TOOLS)
             assert ORCHESTRATION_TOOLS.issubset(SUB_SESSION_DISALLOWED_TOOLS)
         finally:
             await manager.shutdown()
@@ -123,7 +124,7 @@ def test_sub_session_with_main_template_strips_orchestration_tools_and_delegatio
     asyncio.run(scenario())
 
 
-def test_non_main_template_main_session_keeps_check_main_progress_while_sub_strips_all(
+def test_non_main_template_main_session_maps_legacy_view_tool_while_sub_strips_all(
     tmp_path, monkeypatch
 ):
     _isolate_storage(tmp_path, monkeypatch)
@@ -153,7 +154,10 @@ def test_non_main_template_main_session_keeps_check_main_progress_while_sub_stri
         workspace_path=str(tmp_path),
     )
     main_names = {t.name for t in main_tools}
-    assert "check_main_progress" in main_names
+    assert "list_sessions" in main_names
+    assert "get_session" in main_names
+    assert "check_main_progress" not in main_names
+    assert "check_sub_progress" not in main_names
     assert "read_file" in main_names
     assert "start_session" not in main_names
     assert "stop_session" not in main_names
@@ -340,8 +344,8 @@ def test_cli_append_prompt_sub_keeps_non_delegation_rules_and_main_matches_basel
     ("tool_name", "tool_args"),
     [
         ("create_sub_session", {"task_description": "nested"}),
-        ("check_sub_progress", {}),
-        ("check_main_progress", {}),
+        ("list_sessions", {}),
+        ("get_session", {"session_id": "s1"}),
         ("delete_session", {"session_ids": ["s1"]}),
         ("get_session_messages", {"session_id": "s1"}),
     ],
@@ -376,8 +380,20 @@ def test_sub_session_execution_guard_rejects_all_orchestration_tools(tool_name, 
         finally:
             set_session_context()
 
-    asyncio.run(scenario())
+    # tool_adapter 在各工具函数内部才导入这三个处理函数，替身打在 session_view 上，调用时才会拿到替身。
+    list_sessions_for_caller = MagicMock(return_value={"success": True})
+    get_session_view = AsyncMock(return_value={"success": True})
+    delete_sessions_for_caller = AsyncMock(return_value={"success": True})
+    with (
+        patch("src.agent.session_view.list_sessions_for_caller", list_sessions_for_caller),
+        patch("src.agent.session_view.get_session_view", get_session_view),
+        patch("src.agent.session_view.delete_sessions_for_caller", delete_sessions_for_caller),
+    ):
+        asyncio.run(scenario())
     manager.create_sub_session.assert_not_awaited()
     manager.check_sub_progress.assert_not_awaited()
     manager.check_main_progress.assert_not_awaited()
     manager.delete_sessions.assert_not_awaited()
+    list_sessions_for_caller.assert_not_called()
+    get_session_view.assert_not_called()
+    delete_sessions_for_caller.assert_not_called()

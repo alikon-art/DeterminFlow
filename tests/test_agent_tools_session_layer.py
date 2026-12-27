@@ -815,8 +815,14 @@ def test_originated_session_notifications_native_rules_and_no_chain(tmp_path, mo
     routed: list[tuple[str, str, str]] = []
     orig_route = manager.route_message
 
-    async def spy_route(from_session_id: str, to_session_id: str, content: str):
+    routed_kinds: list[str] = []
+
+    async def spy_route(
+        from_session_id: str, to_session_id: str, content: str, *, kind: str = "message", delivery: str = "auto",
+    ):
+        del delivery
         routed.append((from_session_id, to_session_id, content))
+        routed_kinds.append(kind)
         return {"success": True, "message": "ok"}
 
     monkeypatch.setattr(manager, "route_message", spy_route)
@@ -841,7 +847,7 @@ def test_originated_session_notifications_native_rules_and_no_chain(tmp_path, mo
             for s in (session_a, session_b, session_c):
                 manager.register_runtime_session(s)
 
-            # 1) 发起方触发的轮次 -> 通知直接发起方一次，含 ID、标题、前 400 字截断
+            # 发起方触发的轮次只通知直接发起方一次。不超过 4,000 字的正文全文转交，不带手写前缀。
             long_reply = "结" * 450
             session_b.setup_graph(
                 llm=ScriptedModel(responses=[AIMessage(content=long_reply)]),
@@ -851,8 +857,8 @@ def test_originated_session_notifications_native_rules_and_no_chain(tmp_path, mo
             assert len(routed) == 1
             frm, to, body = routed[0]
             assert frm == "sess-B" and to == "sess-A"
-            assert "sess-B" in body and "后端重构" in body
-            assert ("结" * 400) in body and ("结" * 401) not in body
+            assert body == long_reply
+            assert routed_kinds == ["turn_end"]
 
             # 2) 用户在侧栏直接对话（source="human"）-> 不通知发起方
             routed.clear()
@@ -957,8 +963,9 @@ def test_originated_session_notifications_cli_and_cold_or_deleted_origin(tmp_pat
             assert not manager.get_session("orig-1").inbox.empty()
             queued_msg = manager.get_session("orig-1").inbox.get_nowait()
             manager.get_session("orig-1").inbox.task_done()
-            assert "cli-child" in queued_msg.content and "CLI 任务" in queued_msg.content
-            assert ("X" * 400) not in queued_msg.content  # 前缀已占字数，总正文截断为 400 字
+            assert "cli-child" in queued_msg.content
+            assert ("X" * 420) in queued_msg.content
+            assert "已截断" not in queued_msg.content
 
             # 2) CLI 本轮已向发起方 send_message -> 不重复通知
             orig_route_fn = manager.route_message

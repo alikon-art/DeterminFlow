@@ -18,7 +18,9 @@ from .models import (
 from .schema import (
     SCHEMA_VERSION, SESSION_COLUMNS, initialize_schema, table_name, verify_schema,
 )
-from .store_pending import merge_pending, pending_summary, probe_pending, source_is_pending
+from .store_pending import (
+    merge_pending, pending_source_checker, pending_summary, probe_pending, source_is_pending,
+)
 
 
 ROOT_ID_FILE = ".df-session-index-id"
@@ -570,7 +572,14 @@ class SessionIndexStore:
                                  "ORDER BY updated_at_us DESC NULLS LAST, session_id DESC LIMIT ?", tuple(parameters)).fetchall()
             pending = merge_pending(pending, probe_pending(self.data_dir))
             scanned = rows[:limit]
-            visible = [row for row in scanned if not self._session_is_pending(row["source_path"], pending)]
+            if pending["unknown"] or pending["has_more"]:
+                visible = []
+            else:
+                # List once, only now that the rows are read: an intent that
+                # appeared during the query is then still seen.
+                source_pending = pending_source_checker(self.data_dir)
+                visible = [row for row in scanned if row["source_path"] not in pending["source_paths"]
+                           and not source_pending(row["source_path"])]
             if len(visible) != len(scanned):
                 pending["source_kinds"].add("session")
             projection = self._projection_info(connection, "session", pending=pending)

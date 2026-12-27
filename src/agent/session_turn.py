@@ -37,6 +37,8 @@ class SessionTurnMixin:
 
         wait_reply: bool = False,
         checkpoint_recipient: dict | None = None,
+        agent_source: dict | None = None,
+        mergeable: bool = False,
 
     ) -> str | None:
 
@@ -104,6 +106,8 @@ class SessionTurnMixin:
 
             result_future=future,
             checkpoint_recipient=checkpoint_recipient,
+            agent_source=agent_source,
+            mergeable=mergeable,
 
         )
 
@@ -196,6 +200,7 @@ class SessionTurnMixin:
 
         callback = event_callback or self._default_event_callback
         from src.agent.checkpoint_native_turns import requested_recipient
+        await self._deliver_held_to_delegate()
         async with self._locked_invocation_scope(
             callback, checkpoint_recipient=requested_recipient(self, checkpoint_recipient),
         ) as callback:
@@ -257,7 +262,8 @@ class SessionTurnMixin:
 
             follow_up_ids = self._failed_steer_follow_up_ids
             retry_steers = [
-                self._steer_input({**entry, "id": follow_up_ids.get(entry["message_id"])})
+                self._merged_input(entry) if str(entry.get("source") or "").startswith("agent:")
+                else self._steer_input({**entry, "id": follow_up_ids.get(entry["message_id"])})
                 for entry in failed_turn.get("steers", [])
             ]
             self._retry_steers = retry_steers

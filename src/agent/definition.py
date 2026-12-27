@@ -107,16 +107,38 @@ class AgentDefinition:
 # 全局禁用工具集（Fail-closed 安全默认）
 # ============================================================
 
-# 所有 Sub Agent 禁止使用的工具（防止递归创建子会话和权限提升）
-# 参照指南 4.4: ALL_AGENT_DISALLOWED_TOOLS
+# 所有 Sub Agent 禁止使用的工具（防止递归创建子会话和权限提升）。
+# list_sessions 与 get_session 不在这里：旧名字会在装配时映射成它们，
+# 放进这个集合会在白名单之前被删掉。子会话改由 SUB_SESSION_DISALLOWED_TOOLS 剔除。
 ALL_AGENT_DISALLOWED_TOOLS: set[str] = {
     "create_sub_session",       # 防止 Sub Agent 递归创建子会话
-    "check_sub_progress",       # Sub Agent 不应查看其他子会话
     "get_session_messages",     # 会话引用不扩大 Sub Agent 的历史访问范围
     "delete_session",           # Sub Agent 不应删除会话
     "start_session",            # Sub Agent 不应发起独立主会话
     "stop_session",             # Sub Agent 不应停止其他会话
 }
+
+LEGACY_SESSION_VIEW_TOOLS: dict[str, tuple[str, ...]] = {
+    "check_sub_progress": ("list_sessions", "get_session"),
+    "check_main_progress": ("list_sessions", "get_session"),
+}
+
+
+def expand_legacy_session_view_names(names: list[str] | None) -> list[str] | None:
+    """把已停用的查看工具名换成 list_sessions 和 get_session。
+
+    None 和 ["*"] 保持原样。不修改传入的列表。
+    """
+    if not isinstance(names, list) or names == ["*"]:
+        return names
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        for item in LEGACY_SESSION_VIEW_TOOLS.get(name, (name,)):
+            if item not in seen:
+                seen.add(item)
+                expanded.append(item)
+    return expanded
 
 
 # ============================================================
@@ -265,6 +287,13 @@ def resolve_agent_tools(
     Returns:
         最终的工具列表
     """
+    allowed_names = definition.tools
+    if isinstance(allowed_names, list) and allowed_names != ["*"]:
+        allowed_names = expand_legacy_session_view_names(allowed_names)
+    disallowed_names = definition.disallowed_tools
+    if isinstance(disallowed_names, list):
+        disallowed_names = expand_legacy_session_view_names(disallowed_names)
+
     # Step 1: 全局禁用过滤
     filtered = [
         t for t in available_mcp_tools
@@ -272,20 +301,20 @@ def resolve_agent_tools(
     ]
 
     # Step 2: 白名单过滤
-    if definition.tools is None:
+    if allowed_names is None:
         # None = 不给 MCP 工具，仅通信工具
         filtered = []
-    elif definition.tools == ["*"]:
+    elif allowed_names == ["*"]:
         # ["*"] = 全部可用（已经过 Step 1 过滤）
         pass
     else:
         # 指定工具名列表
-        allowed_set = set(definition.tools)
+        allowed_set = set(allowed_names)
         filtered = [t for t in filtered if t.name in allowed_set]
 
     # Step 3: 黑名单剔除
-    if definition.disallowed_tools:
-        disallowed_set = set(definition.disallowed_tools)
+    if disallowed_names:
+        disallowed_set = set(disallowed_names)
         filtered = [t for t in filtered if t.name not in disallowed_set]
 
     # Step 4: 合并通信工具（始终包含）

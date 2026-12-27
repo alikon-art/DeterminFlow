@@ -11,6 +11,8 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from src import config
 from src.core.message_attachments import retain_message_attachments
+from src.core.tool_envelope import result_outcome
+from src.core.tool_images import parse_tool_image_ref
 from src.extension_api import SessionRuntimeHost, SubscriptionQuota
 from src.session_runtime.availability import check_attachment
 from src.session_runtime.deactivation import reject_pending_turns, settle_pending_turns
@@ -82,6 +84,8 @@ class SessionHost(SessionRuntimeHost):
         self._process_lock = asyncio.Lock()
         self._user_message: dict[str, Any] | None = None
         self._turn_quota: dict[str, Any] = {}
+        self._image_results: list[tuple[str, str]] = []
+        self._settled_tool_texts: dict[str, str | None] = {}
         session.delegate_append_prompt = append_prompt
 
     @property
@@ -95,6 +99,11 @@ class SessionHost(SessionRuntimeHost):
 
     def system_prompt(self) -> dict[str, str]:
         return {"mode": "append", "text": self._session.delegate_append_prompt or ""}
+
+    def declares(self, capability: str) -> bool:
+        """本会话的运行时是否声明了某项能力。"""
+        entry = self._runtime_registry.get(self._session.runtime_kind) if self._runtime_registry is not None else None
+        return entry is not None and capability in entry.declaration.capabilities
 
     def check_provider(self) -> None:
         reason = self._closed_reason or self._session.runtime_deactivated_reason
@@ -160,6 +169,14 @@ class SessionHost(SessionRuntimeHost):
             self.check_available()
         session = self._session
         self._turn_quota = {}
+        self._forget_image_results()
+        from src.agent.session_turn_notice import reset_turn_notice_state
+        # 工具停止会在本轮开始后同时置上中止标记。空闲时清队列留下的标记不能带到这一轮。
+        stopped_by_tool = bool(getattr(session, "_turn_stopped_by_tool", False) and session._abort_requested)
+        reset_turn_notice_state(session)
+        if stopped_by_tool:
+            session._turn_stopped_by_tool = True
+        session._turn_source = source or "human"
         session.delegate_bridge_calls.clear()
         session.delegate_bridge_send_targets.clear()
         session._active_turn_tool_started = False
@@ -209,11 +226,15 @@ class SessionHost(SessionRuntimeHost):
             session.status = "running" if session.session_type == "main" else "completed"
             session.updated_at = _now()
             await session.async_save()
-            if not session._abort_requested:
+            if session._abort_requested:
+                from src.agent.session_turn_notice import notify_turn_stopped
+                await notify_turn_stopped(session, source=source, manager=self._session_manager)
+            else:
                 await self._route_unreported_text(final_text, source=source)
             return final_text
         finally:
             self._user_message = None
+            self._forget_image_results()
             if not session.delegate_connected:
                 # 启动中途抛错时，确保尚未握手的进程不能继续用桥。
                 self.report_connected(False)
@@ -301,55 +322,34 @@ class SessionHost(SessionRuntimeHost):
                 return
 
     async def _route_unreported_text(self, final_text: str, *, source: str = "human") -> None:
-        session = self._session
         if self._session_manager is None:
             return
-        deferred_question = getattr(session, "_turn_deferred_input_question", None)
-        wrap_up_recap = getattr(session, "_turn_wrap_up_recap", None)
-        if not final_text.strip() and not deferred_question and not wrap_up_recap:
-            return
-        if session.session_type == "sub" and session.parent_id:
-            if not final_text.strip():
-                return
-            if _REPORTING_TOOLS.intersection(session.delegate_bridge_calls):
-                return
-            try:
-                await self._session_manager.route_message(
-                    from_session_id=session.session_id,
-                    to_session_id=session.parent_id,
-                    content=f"[子Agent 本轮结束] {final_text}",
-                )
-            except Exception:
-                logger.warning("子会话 %s 的结束轮次兜底路由失败", session.session_id, exc_info=True)
-            return
-        if (
-            session.session_type == "main"
-            and session.origin_session_id
-            and source == f"agent:{session.origin_session_id}"
-        ):
-            if session.origin_session_id in session.delegate_bridge_send_targets:
-                return
-            if deferred_question:
-                title_part = f"「{session.display_title[:60]}」" if session.display_title else " "
-                notify_content = f"[会话 {session.session_id}{title_part}等待用户回答] {deferred_question}"
-            elif wrap_up_recap:
-                title_part = f"「{session.display_title[:60]}」" if session.display_title else " "
-                tail = final_text.strip()
-                body = f"{wrap_up_recap} {tail[:400]}" if tail else wrap_up_recap
-                notify_content = f"[会话 {session.session_id}{title_part}本轮结束] {body}"
+        from src.agent.session_turn_notice import route_turn_handoff
+        await route_turn_handoff(self._session_manager, self._session, final_text, source=source)
+
+    def remember_image_result(self, name: str, content: str) -> None:
+        """记住工具桥本轮交给 CLI 的带图片引用的结果。有的 CLI 收到图片后不再回报文字。"""
+        self._image_results.append((name, content))
+
+    def _forget_image_results(self) -> None:
+        self._image_results.clear()
+        self._settled_tool_texts.clear()
+
+    def _tool_text(self, call_id: str, name: str, status: str, text: str) -> str:
+        """CLI 回报的结果缺少图片引用时，换成工具桥交出的同名结果。事件和记录按调用标识取同一份。"""
+        if call_id not in self._settled_tool_texts:
+            ref = parse_tool_image_ref(text)
+            if ref is not None:
+                match = next((item for item in self._image_results if parse_tool_image_ref(item[1]) == ref), None)
+            elif status == "completed" and result_outcome(text) is None:
+                match = next((item for item in self._image_results if item[0] == name), None)
             else:
-                if not final_text.strip():
-                    return
-                title_part = f"「{session.display_title[:60]}」" if session.display_title else ""
-                notify_content = f"[会话 {session.session_id}{title_part} 本轮结束] {final_text[:400]}"
-            try:
-                await self._session_manager.route_message(
-                    from_session_id=session.session_id,
-                    to_session_id=session.origin_session_id,
-                    content=notify_content,
-                )
-            except Exception:
-                logger.warning("被发起会话 %s 的结束轮次通知失败", session.session_id, exc_info=True)
+                match = None  # 失败的调用不占用别的调用的截图。
+            if match is not None:
+                self._image_results.remove(match)
+            self._settled_tool_texts[call_id] = match[1] if match is not None and ref is None else None
+        replacement = self._settled_tool_texts[call_id]
+        return text if replacement is None else replacement
 
     async def _emit(self, event: dict[str, Any]) -> None:
         await self._session._emit_event({**event, "session_id": self._session.session_id})
@@ -360,6 +360,10 @@ class SessionHost(SessionRuntimeHost):
             raise ValueError(f"委托运行时不能发出 {event_type} 事件")
         if event_type == "tool_start":
             self._session._active_turn_tool_started = True
+        elif event_type == "tool_end" and "result" in event:
+            event = {**event, "result": self._tool_text(
+                event["run_id"], event["name"], event["status"], event["result"],
+            )}
         await self._emit(event)
 
     async def append_projection(self, message: dict[str, Any]) -> None:
@@ -374,7 +378,7 @@ class SessionHost(SessionRuntimeHost):
         elif message["type"] == "tool":
             status = message["tool_status"]
             projected = ToolMessage(
-                content=message["content"],
+                content=self._tool_text(message["tool_call_id"], message["name"], status, message["content"]),
                 name=message["name"],
                 tool_call_id=message["tool_call_id"],
                 status="error" if status == "failed" else "success",

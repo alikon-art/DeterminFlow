@@ -13,6 +13,7 @@ from src.agent import turn_activity
 from src.agent.checkpoint_storage import CheckpointUnavailableError
 from src.agent.session_final_save import drain_disk_save
 from src.agent.session_history import history_restriction, read_saved_session
+from src.agent.session_merge import merge_available
 from src.agent.tool_resume import blocks_new_user_message
 from src.core.message_attachments import validate_message_attachments
 from src.core.turn_inputs import is_steer_message, restore_user_message
@@ -428,9 +429,12 @@ class SessionFollowUpsMixin:
             })
 
     def _begin_follow_up_turn(self) -> None:
-        if follow_ups_available(self):
+        # 能并入会话间消息的会话都有轮次 ID，用户能不能追加仍由 follow_ups_available 决定。
+        mergeable = merge_available(self)
+        if mergeable or follow_ups_available(self):
             with self._follow_up_state_lock:
                 self.active_turn_id = f"turn_{uuid4().hex}"
+                self._merge_open = mergeable
 
     def _open_follow_up_turn(self) -> None:
         with self._follow_up_state_lock:
@@ -440,6 +444,7 @@ class SessionFollowUpsMixin:
     def _close_follow_up_receipt(self) -> None:
         with self._follow_up_state_lock:
             self._follow_up_receiving = False
+            self._merge_open = False
 
     def _stream_follow_up_fields(self, user_message=None) -> dict:
         item = self._starting_follow_up
@@ -547,6 +552,8 @@ class SessionFollowUpsMixin:
     async def _finish_follow_up_turn(self, events, *, failed=False) -> None:
         self._close_follow_up_receipt()
         if not follow_ups_available(self):
+            # 子会话的轮次 ID 只供并入会话间消息使用，没有用户追加要收尾。
+            self.active_turn_id = None
             return
         await self._settle_starting_follow_up()
         async with self._follow_up_lock:
@@ -598,7 +605,7 @@ class SessionFollowUpsMixin:
 
     async def _take_steers(self) -> list[HumanMessage]:
         turn = self.active_turn_id
-        if not turn or not self.follow_ups:
+        if not turn or not self.follow_ups or not follow_ups_available(self):
             return []
         async with self._follow_up_lock:
             if (turn != self.active_turn_id or not self._follow_up_receiving

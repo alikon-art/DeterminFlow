@@ -113,23 +113,44 @@ def verify_claude_agent_sdk_files(backend_dir: Path) -> None:
             raise RuntimeError(f"桌面后端缺少 claude-agent-sdk 的包信息: {metadata_dir / name}")
 
 
-def verify_claude_agent_sdk_modules(backend: Path) -> None:
-    """Import the package inside the packaged program, where its modules live in an archive."""
-    code = (
-        "import claude_agent_sdk, claude_agent_sdk.types\n"
-        "from importlib import metadata\n"
-        "print(metadata.version('claude-agent-sdk'))\n"
-    )
+def _run_script(backend: Path, code: str) -> subprocess.CompletedProcess[str]:
+    """Run code inside the packaged program, where its modules live in an archive."""
     with tempfile.TemporaryDirectory(prefix="determinflow-verify-") as directory:
-        script = Path(directory) / "claude_agent_sdk_check.py"
+        script = Path(directory) / "backend_check.py"
         script.write_text(code, encoding="utf-8")
-        result = subprocess.run(
+        return subprocess.run(
             [str(backend), str(script)], capture_output=True, text=True, errors="replace", timeout=120, check=False,
         )
+
+
+def verify_claude_agent_sdk_modules(backend: Path) -> None:
+    result = _run_script(
+        backend,
+        "import claude_agent_sdk, claude_agent_sdk.types\n"
+        "from importlib import metadata\n"
+        "print(metadata.version('claude-agent-sdk'))\n",
+    )
     if result.returncode != 0 or result.stdout.strip() != CLAUDE_AGENT_SDK_VERSION:
         raise RuntimeError(
             f"桌面后端不能导入 claude-agent-sdk {CLAUDE_AGENT_SDK_VERSION}: {result.stdout}{result.stderr[-2000:]}"
         )
+
+
+def verify_image_support(backend: Path) -> None:
+    """Tool images need Pillow with its PNG and JPEG codecs."""
+    result = _run_script(
+        backend,
+        "import io\n"
+        "import PIL.Image\n"
+        "for kind in ('PNG', 'JPEG'):\n"
+        "    data = io.BytesIO()\n"
+        "    PIL.Image.new('RGB', (8, 6), (200, 40, 40)).save(data, kind)\n"
+        "    image = PIL.Image.open(io.BytesIO(data.getvalue()))\n"
+        "    image.load()\n"
+        "    print(image.format, *image.size)\n",
+    )
+    if result.returncode != 0 or result.stdout.splitlines() != ["PNG 8 6", "JPEG 8 6"]:
+        raise RuntimeError(f"桌面后端不能读写 PNG 和 JPEG 图片: {result.stdout}{result.stderr[-2000:]}")
 
 
 def verify_python_license(backend_dir: Path) -> None:
@@ -209,6 +230,7 @@ def verify_backend(repo_root: Path, expected_flavor: str | None = None) -> Path:
         raise RuntimeError(f"桌面后端不存在: {backend}")
     verify_claude_agent_sdk_files(backend.parent)
     verify_claude_agent_sdk_modules(backend)
+    verify_image_support(backend)
     verify_python_license(backend.parent)
     verify_lgpl_pyte_files(backend.parent)
     verify_license_texts(backend.parent, repo_root / "THIRD_PARTY_NOTICES.md")

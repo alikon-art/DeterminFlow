@@ -218,7 +218,7 @@ def list_runtime_models(
             "model_params": capabilities["model_params"] if provider else {},
             "reasoning_efforts": capabilities["reasoning_efforts"] if provider else [],
             "reasoning_control": capabilities.get("reasoning_control") if provider else None,
-            "supports_image_input": bool(capabilities.get("supports_image_input")) if provider else False,
+            "supports_image_input": capabilities.get("supports_image_input") is not False,
             "category": provider.get("category", "") if provider else "",
             "runtime_kind": runtime_kind,
             "runtime_available": unavailable_reason is None,

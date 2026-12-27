@@ -1,15 +1,17 @@
 """会话 REST 路由，从 api_routes 原样搬出。"""
 
+import asyncio
 import copy
 import json
 import logging
 from typing import Any
 
-from fastapi import Body, HTTPException, Request
+from fastapi import Body, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from src.agent import session_access, turn_activity
 from src.agent.session_access import SESSION_ACTION_UNSUPPORTED, access_session
+from src.core.tool_images import read_tool_image
 from src.core.tool_schema import provider_tool_schema
 from src.core.utils import is_visible_to_frontend
 from src.web.checkpoint_branch_routes import read_generic_session
@@ -47,6 +49,8 @@ class CreateMainSessionRequest(BaseModel):
     agent_type: str = "main"
     # A registered project's folder becomes the session's working directory.
     project_id: str | None = None
+    # The new-session page sends this so the terminals opened there continue in the session.
+    take_project_terminals: bool = False
     model_id: str | None = None
     reasoning_effort: str | None = None
 
@@ -391,6 +395,21 @@ async def get_session_detail(session_id: str, request: Request):
     return result
 
 
+@router.get("/sessions/{session_id}/tool-images/{sha256}")
+async def get_session_tool_image(session_id: str, sha256: str, request: Request):
+    """按摘要取本会话工具返回的图片，供聊天记录显示。"""
+    session = access_session(
+        _get_session_manager(request), session_id, principal=web_principal(request), check_entry=False,
+    )
+    image = await asyncio.to_thread(read_tool_image, session_id, sha256) if session else None
+    if image is None:
+        raise HTTPException(status_code=404, detail="图片不存在或已清理")
+    return Response(image.content, media_type=image.content_type, headers={
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.post("/sessions/{session_id}/resume-checkpoint")
 async def resume_session_checkpoint(session_id: str, request: Request):
     """显式恢复原生图；Workflow 会话由原 Task/Executor 拥有。"""
@@ -678,6 +697,18 @@ async def list_session_runtimes(request: Request):
     return {"runtimes": describe_runtimes(registry=_get_runtime_registry(request))}
 
 
+def _take_project_terminals(sm, project_id: str, session_id: str, request: Request) -> None:
+    from src.projects.scope import project_scope_id
+    from src.terminal.manager import terminal_manager
+    from src.terminal.session import TerminalError
+
+    try:
+        root = terminal_manager.resolve_root(sm, session_id, principal=web_principal(request))
+    except TerminalError:
+        return  # Terminals are off, or this session cannot own any: they stay with the project.
+    terminal_manager.hand_over(project_scope_id(project_id), root.id)
+
+
 @router.post("/sessions/main/new")
 async def create_new_main_session(body: CreateMainSessionRequest, request: Request):
     """创建新的主会话，可指定 Agent 类型、模型与推理强度。"""
@@ -703,5 +734,7 @@ async def create_new_main_session(body: CreateMainSessionRequest, request: Reque
         model_id=body.model_id,
         reasoning_effort=body.reasoning_effort,
     )
+    if body.take_project_terminals and body.project_id and result.get("success"):
+        _take_project_terminals(sm, body.project_id, result["session_id"], request)
     return result
 

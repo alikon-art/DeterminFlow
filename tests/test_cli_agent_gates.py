@@ -232,7 +232,8 @@ def test_main_and_sub_sessions_run_on_the_cli_runtime(cli_environment, monkeypat
         await asyncio.wait_for(parent_received.wait(), timeout=1)
         await asyncio.wait_for(main.wait_invocation_complete(), timeout=1)
         routed, reply = main.record[-2:]
-        assert routed["type"] == "user" and routed["content"].endswith("[子Agent 本轮结束] 子任务")
+        assert routed["type"] == "user" and routed["content"].endswith("子任务")
+        assert "[子Agent 本轮结束]" not in routed["content"]
         assert reply["type"] == "assistant" and reply["content"] == routed["content"]
         await manager.shutdown()
         assert not main.delegate_connected and not sub_session.delegate_connected

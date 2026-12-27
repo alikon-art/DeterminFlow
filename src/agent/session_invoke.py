@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, ToolMessage
 import src.config as config
 from src.agent.message_context import compose_user_model_content
 from src.agent.session_checkpoint import checkpoint_enabled, checkpoint_graph_recursion_limit
+from src.agent.session_merge import steer_source_fields
 from src.agent.session_errors import keeps_running_after_recoverable_interrupt
 from src.core.model_call_metering import bind_model_usage_observer
 from src.core.provider_errors import is_permanent_provider_error
@@ -66,6 +67,7 @@ def _build_failed_turn_history_entry(
         "steers": deepcopy(failed_turn.get("steers") or []),
         "error": _failed_turn_history_error(failed_turn.get("error")),
         "failed_at": failed_at,
+        **({"agent_source": deepcopy(failed_turn["agent_source"])} if "agent_source" in failed_turn else {}),
     }
 
 
@@ -148,6 +150,7 @@ class SessionInvokeMixin:
         attachments: list[dict[str, str]] | None = None,
         retry_attempt_count: int = 1,
         retry_steers: list[HumanMessage] | None = None,
+        agent_source: dict | None = None,
     ) -> str:
         """Run one turn and recover interactive Main to its stable checkpoint."""
         observer_token = bind_model_usage_observer(self._record_direct_model_attempt)
@@ -161,6 +164,7 @@ class SessionInvokeMixin:
                 attachments,
                 retry_attempt_count,
                 retry_steers,
+                agent_source,
             )
         finally:
             self._usage_rows_awaiting_output.clear()
@@ -185,6 +189,7 @@ class SessionInvokeMixin:
 
         retry_attempt_count: int = 1,
         retry_steers: list[HumanMessage] | None = None,
+        agent_source: dict | None = None,
 
     ) -> str:
         """Run one turn and recover interactive Main to its stable checkpoint."""
@@ -196,6 +201,7 @@ class SessionInvokeMixin:
                 source,
                 source_name,
                 attachments,
+                agent_source=agent_source,
             )
 
         record_checkpoint = deepcopy(self.record)
@@ -240,6 +246,7 @@ class SessionInvokeMixin:
                 source,
                 source_name,
                 attachments,
+                agent_source=agent_source,
             )
         except Exception as error:
             if self._starting_follow_up is not None:
@@ -254,7 +261,7 @@ class SessionInvokeMixin:
                     current, previous_failed_turn if retry_attempt_count > 1 else None,
                 )
             previous_ids = {entry.get("id") for entry in record_checkpoint}
-            taken_ids = {item["message_id"] for item in self.follow_ups_taken}
+            taken_ids = {item["message_id"] for item in [*self.follow_ups_taken, *self.merged_taken]}
             steers = {message.id: self._checkpoint_record_entry(message) for message in retry_steers or []}
             excluded = previous_ids | taken_ids
             steers.update((entry["id"], entry) for entry in self.record if is_steer_entry(entry)
@@ -302,11 +309,12 @@ class SessionInvokeMixin:
                 "model_id": self.model_id,
                 "error": deepcopy(self.last_error),
                 **provider_turn,
+                **({"agent_source": deepcopy(agent_source)} if isinstance(agent_source, dict) else {}),
             }
             if steers:
                 self.failed_turn["steers"] = [
                     {"message_id": message_id, "content": entry["content"],
-                     "attachments": deepcopy(entry.get("attachments", []))}
+                     "attachments": deepcopy(entry.get("attachments", [])), **steer_source_fields(entry)}
                     for message_id, entry in steers.items()
                 ]
             failed_at = datetime.now(timezone.utc).isoformat()
@@ -392,6 +400,20 @@ class SessionInvokeMixin:
         agent_def = get_agent_definition(self.agent_type)
         return agent_def.max_turns if agent_def else config.MAX_TOOL_ROUNDS
 
+    async def _record_delegated_agent_source(self, content: str, agent_source: dict, record_before: int) -> None:
+        """把来源写到委托运行时刚追加的用户条目上。宿主自己写记录，这里只补这个键。"""
+        stamped = False
+        for entry in reversed(self.record[record_before:]):
+            if not isinstance(entry, dict):
+                continue
+            role = entry.get("type") or entry.get("role")
+            if role == "user" and entry.get("content") == content:
+                entry["agent_source"] = deepcopy(agent_source)
+                stamped = True
+                break
+        if stamped:
+            await self.async_save()
+
     async def _invoke_graph_once(
 
         self,
@@ -411,19 +433,37 @@ class SessionInvokeMixin:
         append_input: bool = True,
         resume_checkpoint: bool = False,
         checkpoint_resume_next: tuple[str, ...] | None = None,
+        agent_source: dict | None = None,
 
     ) -> str:
 
         """内部：执行一轮 graph invoke。"""
+
+        from src.agent.session_turn_notice import begin_turn_sources
+        begin_turn_sources(self, agent_source, resumed=not append_input)
 
         if self.runtime_kind != "native":
             self._current_event_callback = event_callback
             if self._delegate_host is None:
                 from src.session_runtime.errors import RuntimeUnavailableError
                 raise RuntimeUnavailableError(self.runtime_deactivated_reason or "会话运行时尚未挂接")
-            return await self._delegate_host.run_turn(
-                content, source=source, source_name=source_name, attachments=attachments,
-            )
+            record_before = len(self.record)
+            turn_error: BaseException | None = None
+            try:
+                result = await self._delegate_host.run_turn(
+                    content, source=source, source_name=source_name, attachments=attachments,
+                )
+            except BaseException as exc:
+                turn_error = exc
+                raise
+            finally:
+                if isinstance(agent_source, dict):
+                    try:
+                        await self._record_delegated_agent_source(content, agent_source, record_before)
+                    except Exception:
+                        if turn_error is None:
+                            raise
+            return result
 
         self._begin_follow_up_turn()
         self._safety_diagnostic_request = None
@@ -484,6 +524,7 @@ class SessionInvokeMixin:
 
         input_entry = (await self._begin_input_receipt(
             content, source=source, source_name=source_name, attachments=attachments,
+            agent_source=agent_source,
         )) if append_input else None
 
 
@@ -499,6 +540,9 @@ class SessionInvokeMixin:
         if source != "human":
 
             msg_kwargs["additional_kwargs"] = {"source": source}
+
+        if isinstance(agent_source, dict):
+            msg_kwargs.setdefault("additional_kwargs", {})["agent_source"] = deepcopy(agent_source)
 
         # 用户消息注入：仅影响入模内容；展示正文始终保留用户原话。
         _injection_content, injection_meta = session_module._build_injection_content() if append_input else ("", [])
@@ -538,6 +582,9 @@ class SessionInvokeMixin:
         if source != "human":
 
             add_extra["source"] = source
+
+        if isinstance(agent_source, dict):
+            add_extra["agent_source"] = deepcopy(agent_source)
 
         if attachments:
 

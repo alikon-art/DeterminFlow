@@ -365,6 +365,28 @@ Backend Extension 可通过 `runtime.get_service("plugin_config")` 读取本次�
 自带标题与栏目，右上角约 60px 留给 Core 的关闭按钮。Core 以 `?theme=dark` 或
 `?theme=light` 传入当前主题；页面在框架里按 Esc 也会关闭弹窗。
 
+### `[right_pane]`
+
+让 `[page]` 的页面在会话右栏多一个页签，排在「改动」「文件」「终端」之后，每个 Plugin 最多一个。
+声明本节时必须同时有 `[page]`；Plugin 没在运行时不显示页签。
+
+```toml
+[right_pane]
+label = "浏览器"
+icon = "globe"
+```
+
+| 字段 | 必填 | 说明 |
+|---|---:|---|
+| `label` | 是 | 页签名称，最多 20 个字符 |
+| `icon` | 否 | `globe`、`monitor`、`image`、`table`；其他值或不填时使用默认图标 |
+
+页面占满页签区域。Core 以 `?theme=` 传入当前主题，以 `&session=` 传入当前会话 ID。新对话还没有
+会话，地址不带 `session`；发出第一条消息后，页面带着新会话 ID 重新加载。切换主题或会话也会重新加载，
+切到其他页签、关闭页签或收起右栏会卸载页面，需要保留的状态应放在 Plugin 后端。
+
+旧版 Core 会忽略本节，Plugin 仍可安装，只是没有页签。
+
 ## 安装锁与状态
 
 Core 把 checkout 存入 `data/plugins/checkouts/<plugin-id>/<revision>`，把锁写入

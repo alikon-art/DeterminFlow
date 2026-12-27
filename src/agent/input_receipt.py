@@ -55,7 +55,7 @@ class InputReceiptMixin:
         self._input_native_handoff = False
         self._input_receipt_event_sent = False
 
-    async def _begin_input_receipt(self, content, *, source, source_name, attachments):
+    async def _begin_input_receipt(self, content, *, source, source_name, attachments, agent_source=None):
         from src.agent.session_checkpoint import checkpoint_enabled
         if not checkpoint_enabled(self) or getattr(self, "_checkpoint_saver", None) is None:
             return None
@@ -67,6 +67,8 @@ class InputReceiptMixin:
             extra["name"] = source_name
         if attachments:
             extra["attachments"] = deepcopy(attachments)
+        if isinstance(agent_source, dict):
+            extra["agent_source"] = deepcopy(agent_source)
         with self._follow_up_state_lock:
             item = self._starting_follow_up
             message_id = item["message_id"] if item is not None else self._next_message_id()

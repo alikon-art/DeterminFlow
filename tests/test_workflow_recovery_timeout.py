@@ -90,3 +90,81 @@ def test_client_can_extend_only_one_recovery_request_timeout(monkeypatch) -> Non
 
     asyncio.run(scenario())
     assert timeouts == [0.01, 0.1, 0.01]
+
+
+def _read_startup_timeout(environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from src.config import WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS; "
+                "print(WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS)"
+            ),
+        ],
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_executor_startup_timeout_config_is_strict_and_prefixed() -> None:
+    name = "DETERMINFLOW_WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS"
+    environment = os.environ.copy()
+    environment.pop(name, None)
+    default = _read_startup_timeout(environment)
+    assert default.returncode == 0, default.stderr
+    assert default.stdout.strip() == "300"
+
+    for accepted in ("30", "900"):
+        valid = _read_startup_timeout({**environment, name: accepted})
+        assert valid.returncode == 0, valid.stderr
+        assert valid.stdout.strip() == accepted
+
+    for rejected in ("29", "901"):
+        invalid = _read_startup_timeout({**environment, name: rejected})
+        assert invalid.returncode != 0
+        assert "WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS 必须在 30 到 900 秒之间" in invalid.stderr
+
+
+def test_pool_applies_startup_timeout_to_members_but_not_retired_leases(
+    tmp_path, monkeypatch,
+) -> None:
+    from src.workflow import executor_pool
+
+    member_timeouts = {}
+    lease_timeouts = []
+
+    class RecordingLease:
+        def __init__(self, _path):
+            pass
+
+        def acquire(self, timeout):
+            lease_timeouts.append(timeout)
+
+        def release(self):
+            pass
+
+    class RecordingSupervisor:
+        def __init__(self, *, executor_id, startup_timeout, **_options):
+            member_timeouts[executor_id] = startup_timeout
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(executor_pool, "ExecutorProcessLease", RecordingLease)
+    monkeypatch.setattr(executor_pool, "WorkflowExecutorSupervisor", RecordingSupervisor)
+    executor_pool._save_pool_state(tmp_path, executor_pool.executor_ids(3))
+
+    async def scenario():
+        pool = executor_pool.WorkflowExecutorPool(2, data_dir=tmp_path, startup_timeout=300)
+        await pool.start()
+        await pool.stop()
+
+    asyncio.run(scenario())
+    assert member_timeouts == {"workflow-executor-0": 300, "workflow-executor-1": 300}
+    assert lease_timeouts == [60.0]

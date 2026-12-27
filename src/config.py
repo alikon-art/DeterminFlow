@@ -173,6 +173,15 @@ if not 30 <= WORKFLOW_EXECUTOR_RECOVERY_TIMEOUT_SECONDS <= 900:
         "WORKFLOW_EXECUTOR_RECOVERY_TIMEOUT_SECONDS 必须在 30 到 900 秒之间，当前为 "
         f"{WORKFLOW_EXECUTOR_RECOVERY_TIMEOUT_SECONDS!r}"
     )
+WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS = _get_determinflow_int_config(
+    "WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS",
+    300,
+)
+if not 30 <= WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS <= 900:
+    raise ValueError(
+        "WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS 必须在 30 到 900 秒之间，当前为 "
+        f"{WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS!r}"
+    )
 
 
 # 原生检查点与会话索引共用解析后的数据库位置。检查点开关只决定是否打开
@@ -325,11 +334,6 @@ SESSION_CHECKPOINT_SYNC_TOOL_TIMEOUT_SECONDS, SESSION_CHECKPOINT_SYNC_TOOL_TIMEO
     _checkpoint_lookup(os.environ, "SESSION_CHECKPOINT_SYNC_TOOL_TIMEOUT_OVERRIDES", {}, use_settings=True),
 )
 
-AGENT_MESSAGE_HEADER = _get_config_value(
-    "AGENT_MESSAGE_HEADER",
-    "[来自 {source_type} {source_id} 的消息{task_info}]"
-)
-
 ROUNDTABLE_MAX_SEATS = _get_int_config("ROUNDTABLE_MAX_SEATS", 6)
 # 设置页不再展示这一项，仍作为 MAX_TOOL_ROUNDS 的缺省值。旧 settings.json 里的值继续生效。
 ROUNDTABLE_SEAT_MAX_TOOL_ROUNDS = _get_int_config("ROUNDTABLE_SEAT_MAX_TOOL_ROUNDS", 3)
@@ -427,7 +431,6 @@ CONFIG_ITEMS: list[dict[str, Any]] = [
     {"key": "SUB_AGENT_MAX_ROUNDS", "label": "子智能体最大轮次", "group": "agent", "type": "number", "min": 1, "max": 50},
     {"key": "SESSION_CACHE_MAX_ENTRIES", "label": "历史会话内存缓存数", "group": "agent", "type": "number", "min": 1, "max": 512},
     {"key": "SESSION_HISTORY_MAX_ENTRIES", "label": "历史会话保留数", "group": "agent", "type": "number", "min": 0, "max": 100000},
-    {"key": "AGENT_MESSAGE_HEADER", "label": "消息标头模板", "group": "agent", "type": "string"},
     # 圆桌。已从设置页去掉的键不再放进这里；ROUNDTABLE_SEAT_MAX_TOOL_ROUNDS 仍由模块变量读取。
     {"key": "ROUNDTABLE_MAX_SEATS", "label": "最大席位数", "group": "roundtable", "type": "number", "min": 2, "max": 20},
     {"key": "ROUNDTABLE_MAX_IDLE_CYCLES", "label": "圆桌主持人最大空闲循环", "group": "roundtable", "type": "number", "min": 10, "max": 200},

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "determinflow"
-version = "2.0.1"
+version = "2.0.2"
 description = "A recoverable and auditable AI workflow runtime"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,7 @@ classifiers = [
 ]
 dependencies = [
   "openai==2.44.0",
+  "Pillow==12.3.0",
   "mcp==1.28.1",
   "python-dotenv==1.2.2",
   "rich==15.0.0",

@@ -5,6 +5,7 @@ from .models import (
     ExtensionHeaderStatus,
     ExtensionManifest,
     ExtensionPage,
+    ExtensionRightPane,
     HealthCheckResult,
     PromptContextRequest,
     PromptContribution,
@@ -22,6 +23,7 @@ from .session_runtime import (
     SESSION_RUNTIME_CAPABILITIES,
     SUBAGENTS_DISABLE,
     TERMINAL_TAKEOVER,
+    TOOLS_IMAGES,
     TOOLS_INJECT,
     TURN_INTERRUPT,
     TURN_STEER,
@@ -35,6 +37,7 @@ from .session_runtime import (
     SessionRuntimeStart,
     SubscriptionQuota,
 )
+from .tool_images import tool_image_result
 from .workflow import WorkflowRuntime
 
 __all__ = [
@@ -49,6 +52,7 @@ __all__ = [
     "SESSION_RUNTIME_CAPABILITIES",
     "SUBAGENTS_DISABLE",
     "TERMINAL_TAKEOVER",
+    "TOOLS_IMAGES",
     "TOOLS_INJECT",
     "TURN_INTERRUPT",
     "TURN_STEER",
@@ -63,6 +67,7 @@ __all__ = [
     "ExtensionHeaderStatus",
     "ExtensionPage",
     "ExtensionRegistrar",
+    "ExtensionRightPane",
     "HealthCheckResult",
     "PromptContextRequest",
     "PromptContribution",
@@ -70,4 +75,5 @@ __all__ = [
     "SessionRuntimeStart",
     "SubscriptionQuota",
     "WorkflowRuntime",
+    "tool_image_result",
 ]

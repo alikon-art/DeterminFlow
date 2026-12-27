@@ -75,6 +75,13 @@ libffi, mpdecimal, XZ/liblzma, zlib, libuuid, libedit, and ncurses) are in
 `_internal/licenses/python/THIRD_PARTY_LICENSES.txt` (kept in
 `desktop/pyinstaller/licenses/python/THIRD_PARTY_LICENSES.txt`).
 
+`pillow` 12.3.0（MIT-CMU）的包里含有 libjpeg-turbo、FreeType、libwebp、LittleCMS 等图片库。
+Pillow 和这些库的许可证全文都在产物的 `pillow-12.3.0.dist-info/licenses/LICENSE` 中。
+
+The `pillow` 12.3.0 package (MIT-CMU) contains imaging libraries such as libjpeg-turbo, FreeType, libwebp, and
+LittleCMS. The full license texts of Pillow and these libraries are in `pillow-12.3.0.dist-info/licenses/LICENSE` in
+the package.
+
 `langchain-core` 1.4.8 和 `langsmith` 0.10.3（均为 MIT）发布的包里没有许可证文件。它们的许可证全文取自上游仓库对应版本的标签，
 保存在 [`desktop/pyinstaller/licenses`](desktop/pyinstaller/licenses/sources.json)，打包时放进产物里各自的 `dist-info/licenses` 目录。
 

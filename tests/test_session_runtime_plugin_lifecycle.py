@@ -199,6 +199,38 @@ async def test_empty_startup_has_no_session_and_can_configure_main_agent(isolate
     assert list(env.sessions_dir.glob("*.json")) == []
 
 
+async def test_process_startup_hands_the_configured_timeout_to_each_supervisor(isolated_web, monkeypatch):
+    from src.workflow import executor_pool
+
+    seen = []
+
+    class SupervisorReached(RuntimeError):
+        pass
+
+    class RecordingSupervisor:
+        def __init__(self, *, startup_timeout, **_options):
+            seen.append(startup_timeout)
+
+        async def start(self):
+            raise SupervisorReached
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(web_server, "WORKFLOW_EXECUTOR_MODE", "process")
+    monkeypatch.setattr(web_server, "WORKFLOW_EXECUTOR_STARTUP_TIMEOUT_SECONDS", 437)
+    monkeypatch.setattr(executor_pool, "WorkflowExecutorSupervisor", RecordingSupervisor)
+    monkeypatch.setitem(
+        executor_pool.WorkflowExecutorPool.__init__.__kwdefaults__, "data_dir", isolated_web.root / "data",
+    )
+    app = SimpleNamespace(state=SimpleNamespace(extension_manager=plugin_host(isolated_web)))
+
+    with pytest.raises(SupervisorReached):
+        async with web_server.lifespan(app):
+            pass
+    assert seen == [437]
+
+
 async def test_plugin_target_state_applies_only_on_restart_and_recovers_external_id(isolated_web, monkeypatch):
     env = isolated_web
     install_fixture(env)

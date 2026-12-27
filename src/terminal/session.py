@@ -66,6 +66,8 @@ class Terminal:
     ):
         self.id = terminal_id
         self.root_session_id = root_id
+        # The project this terminal came from; its open viewers stay connected until they switch to the session.
+        self.handed_over_from: str | None = None
         self.execution_target = execution_target
         self.cwd = cwd
         self.shell = select_shell(shell_environment())

@@ -35,6 +35,30 @@ def message_line(entry: dict[str, Any]) -> str:
     return " ".join(text.split())
 
 
+def session_view_metadata(
+    model_id: Any,
+    model_params: Any,
+    last_error: Any,
+) -> tuple[str | None, str | None, dict[str, str] | None]:
+    """模型、思考档位，以及只含 code 和 message 的最近错误。
+
+    工具返回用这三项。目录摘要和 get_summary 不带出它们。
+    """
+    model = model_id if isinstance(model_id, str) and model_id else None
+    effort = None
+    if isinstance(model_params, dict):
+        raw_effort = model_params.get("reasoning_effort")
+        if isinstance(raw_effort, str) and raw_effort:
+            effort = raw_effort
+    public_error = None
+    if isinstance(last_error, dict):
+        code = last_error.get("code")
+        message = last_error.get("message")
+        if isinstance(code, str) and code and isinstance(message, str) and message:
+            public_error = {"code": code, "message": message}
+    return model, effort, public_error
+
+
 def display_title(custom_title: Any, auto_title: Any, task_description: Any, record: Any) -> str:
     """The title a list shows: the user's own, else the automatic one, else the task the session started
     with, else how its first message begins."""
@@ -158,6 +182,10 @@ class SessionMetadata:
     # selection or orchestration origin/project/worktree fields; readers refresh
     # the entry from its file first.
     model_fields_loaded: bool = True
+    # Appended for the session view tools. to_summary() does not project them.
+    model: str | None = None
+    reasoning_effort: str | None = None
+    last_error: dict[str, str] | None = None
 
     @classmethod
     def from_index_row(cls, row: dict[str, Any]) -> "SessionMetadata":
@@ -260,6 +288,11 @@ class SessionMetadata:
         from src.core.user_input_manager import has_pending_input
         pending_input_flag = has_pending_input(data)
         awaiting_reply_flag = data.get("awaiting_reply") is True
+        chosen_model = data.get("model_id")
+        chosen_params = dict(data.get("model_params") or {})
+        view_model, view_effort, view_error = session_view_metadata(
+            chosen_model, chosen_params, data.get("last_error"),
+        )
         return cls(
             session_id=str(data.get("session_id") or fallback_id),
             session_type=session_type,
@@ -285,8 +318,8 @@ class SessionMetadata:
             scope_hash=str(data.get("scope_hash") or ""),
             checkpoint_origin=origin_summary(access) if not restricted else {},
             checkpoint_restricted=restricted,
-            model_id=data.get("model_id"),
-            model_params=dict(data.get("model_params") or {}),
+            model_id=chosen_model,
+            model_params=chosen_params,
             runtime_kind=kind,
             external_session_id=external_id if isinstance(external_id, str) and external_id else None,
             runtime_label=runtime_label if isinstance(runtime_label, str) else None,
@@ -299,6 +332,9 @@ class SessionMetadata:
             worktree=worktree,
             has_pending_input=pending_input_flag,
             awaiting_reply=awaiting_reply_flag,
+            model=view_model,
+            reasoning_effort=view_effort,
+            last_error=view_error,
         )
 
     @classmethod
@@ -306,6 +342,10 @@ class SessionMetadata:
         summary = session.get_summary()
         from src.core.user_input_manager import has_pending_input
         has_pending_input_session = has_pending_input(session)
+        view_model, view_effort, view_error = session_view_metadata(
+            getattr(session, "model_id", None), getattr(session, "model_params", None),
+            getattr(session, "last_error", None),
+        )
         return cls(
             session_id=session.session_id,
             session_type=session.session_type,
@@ -347,6 +387,9 @@ class SessionMetadata:
             worktree=normalize_worktree_data(getattr(session, "worktree", None)),
             has_pending_input=bool(has_pending_input_session),
             awaiting_reply=getattr(session, "awaiting_reply", False) is True,
+            model=view_model,
+            reasoning_effort=view_effort,
+            last_error=view_error,
         )
 
     def to_summary(self) -> dict[str, Any]:

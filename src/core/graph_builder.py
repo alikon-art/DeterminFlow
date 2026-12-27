@@ -144,10 +144,12 @@ def _make_llm_node(llm: BaseChatModel, tools: list[BaseTool]):
         from src.agent.session_follow_ups import STEER_DELIVERY, STEER_SETTLEMENT
         owner = session if session_id == getattr(session, "session_id", None) else None
         taken = await owner._take_steers() if getattr(owner, "active_turn_id", None) else []
+        # 会话间消息与用户追加在同一个取件点取出，状态各自保存。
+        merged = await owner._take_session_messages() if getattr(owner, "active_turn_id", None) else []
         replay = getattr(owner, "_retry_steers", [])
         if replay:
             owner._retry_steers = []
-        steers = [*replay, *taken] if replay or taken else []
+        steers = [*replay, *(owner._order_turn_inputs(taken, merged) if merged else taken)]
         if steers:
             await adispatch_custom_event(STEER_DELIVERY, steers)
             messages = [*messages, *steers]
@@ -255,7 +257,12 @@ def _make_llm_node(llm: BaseChatModel, tools: list[BaseTool]):
                 selected_llm = (
                     llm if recovery_final or (state.get("remaining_rounds") or 0) <= 1 else current_llm_with_tools
                 )
-                sent_messages = request_messages
+                from src.core.image_delivery import hydrate_images_for_request
+                # Image bytes stay off the persisted/compressed transcript. Budget
+                # them, then hydrate only the request copy sent to this model.
+                sent_messages = await hydrate_images_for_request(
+                    request_messages, model_override=model_override,
+                )
                 call_kwargs = {}
                 checkpoint_usage = None
                 checkpoint_session = get_session_context().get("session") if checkpoint_active else None
@@ -371,6 +378,11 @@ def _make_llm_node(llm: BaseChatModel, tools: list[BaseTool]):
         if taken and getattr(session, "_checkpoint_saver", None) is None:
             confirmed = asyncio.get_running_loop().create_future()
             await adispatch_custom_event(STEER_SETTLEMENT, (taken, response, confirmed))
+            await confirmed
+        if merged and getattr(session, "_checkpoint_saver", None) is None:
+            from src.agent.session_merge import MERGE_SETTLEMENT
+            confirmed = asyncio.get_running_loop().create_future()
+            await adispatch_custom_event(MERGE_SETTLEMENT, (merged, response, confirmed))
             await confirmed
 
         remaining = state.get("remaining_rounds") or 0

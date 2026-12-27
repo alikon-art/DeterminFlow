@@ -806,10 +806,10 @@ def test_deferred_turn_notification_native_and_cli_even_when_reply_empty(monkeyp
 
     async def scenario():
         mgr = SessionManager()
-        routed: list[tuple[str, str, str]] = []
+        routed: list[tuple[str, str, str, str]] = []
 
-        async def fake_route(from_session_id: str, to_session_id: str, content: str):
-            routed.append((from_session_id, to_session_id, content))
+        async def fake_route(from_session_id: str, to_session_id: str, content: str, *, kind: str = "message"):
+            routed.append((from_session_id, to_session_id, content, kind))
             return {"success": True}
 
         mgr.route_message = fake_route
@@ -822,14 +822,19 @@ def test_deferred_turn_notification_native_and_cli_even_when_reply_empty(monkeyp
         await native_child._route_unreported_native_text(
             "", reported_to_parent=False, reported_to_origin=False, source="agent:origin-0",
         )
-        assert routed == [("child-n", "origin-0", "[会话 child-n「修复鉴权」等待用户回答] 要保留旧 token 吗？")]
+        assert routed == [("child-n", "origin-0", "要保留旧 token 吗？", "awaiting_input")]
 
         routed.clear()
         native_child._turn_deferred_input_question = None
         await native_child._route_unreported_native_text(
             "   ", reported_to_parent=False, reported_to_origin=False, source="agent:origin-0",
         )
-        assert routed == []
+        assert len(routed) == 1
+        assert routed[0][0] == "child-n"
+        assert routed[0][1] == "origin-0"
+        assert routed[0][3] == "failure"
+        assert "本轮结束但没有输出" in routed[0][2]
+        routed.clear()
 
         cli_child = _make_main_session("child-c", runtime_kind="cli_codex", title="重构缓存")
         cli_child.origin_session_id = "origin-0"
@@ -838,7 +843,7 @@ def test_deferred_turn_notification_native_and_cli_even_when_reply_empty(monkeyp
         host = SessionHost(cli_child, append_prompt="", workspace_path=str(tmp_path), session_manager=mgr)
 
         await host._route_unreported_text("", source="agent:origin-0")
-        assert routed == [("child-c", "origin-0", "[会话 child-c「重构缓存」等待用户回答] 是否切换 Redis？")]
+        assert routed == [("child-c", "origin-0", "是否切换 Redis？", "awaiting_input")]
 
     asyncio.run(scenario())
 

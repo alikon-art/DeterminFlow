@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import uuid
@@ -18,6 +19,8 @@ from src.agent.session_access import access_session
 from src.cli_agent.session_tokens import session_tokens
 from src.cli_agent.tool_bridge_policy import MCP_SERVER_NAME, describe_bridged_tool
 from src.core.principal import session_token_principal
+from src.core.tool_images import load_tool_image_for_model, parse_tool_image_ref
+from src.extension_api import TOOLS_IMAGES
 from src.session.context import set_session_context, tool_call_context
 from src.session_runtime.launch import BRIDGE_ROUTE_PREFIX
 
@@ -86,6 +89,23 @@ def _session_context_fields(session: Any) -> dict[str, Any]:
     }
 
 
+async def _result_images(session: Any, content: str) -> list[dict[str, str]]:
+    """结果引用的本会话图片。运行时没有声明能收图或图片读不到时为空，文字照常返回。"""
+    ref = parse_tool_image_ref(content)
+    if ref is None or not session._delegate_host.declares(TOOLS_IMAGES):
+        return []
+    try:
+        loaded = await load_tool_image_for_model(ref)
+    except Exception:
+        # 工具已经执行完，取图失败不能让整次调用看起来失败。
+        logger.warning("会话 %s 的工具图片读取失败", session.session_id, exc_info=True)
+        return []
+    if isinstance(loaded, dict):
+        return []
+    data, mime_type = loaded
+    return [{"data": base64.b64encode(data).decode("ascii"), "mime_type": mime_type}]
+
+
 async def execute_bridged_tool(
     session: Any,
     name: str,
@@ -111,10 +131,12 @@ async def execute_bridged_tool(
     if name == "send_message":
         from src.core.tool_outcome import tool_result_status
         if tool_result_status(content) == "completed":
-            target_id = (arguments or {}).get("session_id")
-            if isinstance(target_id, str) and target_id:
+            from src.agent.session_turn_notice import resolve_message_target
+            target_id = resolve_message_target((arguments or {}).get("session_id"), session.parent_id)
+            if target_id:
                 session.delegate_bridge_send_targets.add(target_id)
-    return {"content": content, "is_error": False}
+    images = await _result_images(session, content)
+    return {"content": content, "is_error": False, **({"images": images} if images else {})}
 
 
 @router.get("/tools")
@@ -159,6 +181,8 @@ async def call_bridged_tool(body: BridgeCallRequest, request: Request):
             await user_input_mgr.fallback_deliver_for_call(call_id)
             return {"content": "客户端连接已断开", "is_error": True}
         user_input_mgr.mark_call_delivered(call_id)
+        if parse_tool_image_ref(result["content"]) is not None:
+            session._delegate_host.remember_image_result(body.name, result["content"])
         return result
     except asyncio.CancelledError:
         if not tool_task.done():

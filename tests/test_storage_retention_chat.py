@@ -67,6 +67,10 @@ def _discover_chat(root, *, cron_ids=frozenset(), entries=None):
 def test_an_inactive_conversation_is_packed_with_its_task_and_restores_as_active(root):
     originals = _conversation(root)
     kept = _conversation(root, "chat-fresh", stamp=FRESH)
+    images = {name: root.data_dir / "tool-images" / name for name in ("chat-1", "chat-1-node", "chat-fresh")}
+    for directory in images.values():
+        directory.mkdir(parents=True)
+        (directory / ("a" * 64)).write_bytes(b"image")
 
     units, skipped = _discover_chat(root)
 
@@ -78,6 +82,9 @@ def test_an_inactive_conversation_is_packed_with_its_task_and_restores_as_active
     assert (manifest["kind"], manifest["session_count"], manifest["task_count"]) == ("chat", 3, 1)
     assert manifest["checkpoint_threads"] == ["chat-1-node:main"]
     assert not any(path.exists() for path in originals)
+    # Images returned by tools are dropped, not packed.
+    assert [name for name, directory in images.items() if directory.exists()] == ["chat-fresh"]
+    assert all(name.startswith(("sessions/", "workflows/")) for name in manifest["members"])
     assert all(path.read_bytes() == raw for path, raw in kept.items())
     assert [(meta["unit_id"], meta["kind"]) for meta in list_archives(root.archive_dir)] == [("chat.chat-1", "chat")]
 
@@ -253,6 +260,37 @@ def test_a_conversation_that_cannot_be_unloaded_stays_and_is_made_ready_again(ro
     # Lookups answered "not found" during the attempt and work again afterwards.
     assert held == [True] and manager.get_session("chat-1") is not None
     assert activated == ["chat-1"]
+
+
+def test_stopping_ends_the_pass_even_when_unloading_swallows_the_cancellation(root, monkeypatch):
+    originals = [_conversation(root, f"chat-{index}", with_task=False) for index in range(3)]
+    service, manager, _activated = _controller(root, monkeypatch, chat_auto_archive=True)
+    monkeypatch.setattr(service_module, "FIRST_RUN_DELAY_SECONDS", 0)
+    unload = manager.unload_idle_sessions
+
+    async def scenario():
+        unloading = asyncio.Event()
+
+        async def swallow_cancellation(session_ids) -> bool:
+            # Stopping a session's consumer absorbs a cancellation that arrives while it waits.
+            if not unloading.is_set():
+                unloading.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+            return await unload(session_ids)
+
+        monkeypatch.setattr(manager, "unload_idle_sessions", swallow_cancellation)
+        await service.start()
+        await asyncio.wait_for(unloading.wait(), 5)
+        await asyncio.wait_for(service.stop(), 5)
+
+    asyncio.run(scenario())
+
+    # The conversation under way is finished; the others were not touched.
+    assert [any(path.exists() for path in files) for files in originals] == [False, True, True]
+    assert service._read_last_run()["status"] == "interrupted"
 
 
 def test_delete_alone_removes_expired_conversations_for_good(root, monkeypatch):

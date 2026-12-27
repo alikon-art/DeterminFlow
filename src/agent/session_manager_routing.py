@@ -2,7 +2,12 @@
 import logging
 from typing import Awaitable, Callable
 
+from src.agent.session_held import ROUTE_KIND_LABELS, agent_header
+from src.agent.session_merge import merge_available
+
 logger = logging.getLogger("src.agent.session_manager")
+
+_ROUTE_DELIVERIES = frozenset({"auto", "queue"})
 
 
 class SessionManagerRoutingMixin:
@@ -118,16 +123,104 @@ class SessionManagerRoutingMixin:
     # 统一消息路由
     # ============================================================
 
-    def _format_agent_header(self, from_session_id: str, task: str = "") -> str:
-        """使用可配置模板格式化 Agent 间消息标头。"""
-        from src.config import AGENT_MESSAGE_HEADER
-        session = self.sessions.get(from_session_id)
-        task_info = f" | 任务: {task}" if task else ""
-        return AGENT_MESSAGE_HEADER.format(
-            source_type="会话",
-            source_id=from_session_id,
-            task_info=task_info,
-        )
+    def _route_node(self, session_id: str):
+        """热会话优先，否则读目录里的冷会话。"""
+        hot = self.sessions.get(session_id)
+        if hot is not None:
+            return hot
+        getter = getattr(self, "_get_session_metadata", None)
+        if getter is not None:
+            return getter(session_id)
+        catalog = getattr(self, "_session_catalog", None)
+        if catalog is None:
+            return None
+        return catalog.get(session_id)
+
+    def _route_parent_reaches(self, start_id: str, target_id: str) -> bool:
+        """从 start_id 沿父会话往上走，是否能走到 target_id。不含起点自身。"""
+        visited: set[str] = set()
+        current: str | None = start_id
+        while current and current not in visited:
+            visited.add(current)
+            node = self._route_node(current)
+            if node is None:
+                return False
+            parent_id = getattr(node, "parent_id", None) or None
+            if parent_id == target_id:
+                return True
+            current = parent_id
+        return False
+
+    def _route_origin(self, session_id: str) -> str | None:
+        node = self._route_node(session_id)
+        if node is None:
+            return None
+        origin = getattr(node, "origin_session_id", None)
+        return origin or None
+
+    def _route_relation(self, from_session_id: str, to_session_id: str) -> str:
+        """接收方眼中的发送方关系。祖先关系优先于发起关系。"""
+        if self._route_parent_reaches(from_session_id, to_session_id):
+            return "子代理"
+        if self._route_parent_reaches(to_session_id, from_session_id):
+            return "父会话"
+        if self._route_origin(from_session_id) == to_session_id:
+            return "你发起的会话"
+        if self._route_origin(to_session_id) == from_session_id:
+            return "发起方"
+        # 同一棵树里既不是祖先也不是发起关系的会话，标头只有这五个词，用同级子代理。
+        return "同级子代理"
+
+    def _route_title(self, session) -> str:
+        """会话标题。没有标题时用任务描述前 30 字。"""
+        for attr in ("custom_title", "auto_title"):
+            value = getattr(session, attr, None)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        task = getattr(session, "task_description", None)
+        if isinstance(task, str) and task.strip():
+            return task.strip()[:30]
+        return ""
+
+    def _route_agent_header(self, from_session, from_session_id: str, to_session_id: str, kind: str) -> tuple[str, dict]:
+        relation = self._route_relation(from_session_id, to_session_id)
+        title = self._route_title(from_session)
+        agent_source = {
+            "session_id": from_session_id,
+            "relation": relation,
+            "title": title,
+            "kind": kind,
+        }
+        return agent_header(agent_source, kind), agent_source
+
+    def _route_target_busy(self, session) -> bool:
+        if session._inbox_block_reason() is not None:
+            return True
+        if session.invocation_active:
+            return True
+        lock = getattr(session, "_invoke_lock", None)
+        if lock is not None and lock.locked():
+            return True
+        if getattr(session, "_invoke_waiters", 0):
+            return True
+        if getattr(session, "status", None) == "streaming":
+            return True
+        inbox = getattr(session, "inbox", None)
+        if inbox is not None and not inbox.empty():
+            return True
+        return False
+
+    def _route_delivery_result(self, session, *, mergeable: bool = False) -> str:
+        """started 表示对方空闲；merged 表示已排入对方当前回合；其余情况是 queued。"""
+        if mergeable and session.merge_turn_open:
+            return "merged"
+        if self._route_target_busy(session):
+            return "queued"
+        if getattr(session, "runtime_kind", "native") == "native":
+            consumer = getattr(session, "_consumer_task", None)
+            if consumer is None or consumer.done():
+                return "queued"
+        return "started"
 
     def _is_ancestor_or_self(self, session_id: str, target_id: str) -> bool:
         """判断 target_id 是否位于 session_id 的父级链路上（含自身）。"""
@@ -156,25 +249,49 @@ class SessionManagerRoutingMixin:
             return True
         return False
 
-    async def route_message(self, from_session_id: str, to_session_id: str, content: str) -> dict:
+    async def _load_cold_sub_target(self, from_session_id: str, to_session_id: str) -> dict | None:
+        """目标是可发消息范围内的冷原生子代理时先装载。返回错误，或返回 None 继续路由。"""
+        from src.agent.session_cold_sub import activate_cold_sub, is_cold_native_sub
+
+        if not is_cold_native_sub(self, to_session_id):
+            return None
+        root = self._get_delegation_root(from_session_id)
+        same_tree = root is not None and root == self._get_delegation_root(to_session_id)
+        if not same_tree and not self._is_direct_origin_pair(from_session_id, to_session_id):
+            return {"success": False, "message": f"跨委派会话树通信不被允许 ({from_session_id[:8]} 与 {to_session_id[:8]} 不在同一棵树)"}
+        return await activate_cold_sub(self, to_session_id)
+
+    async def route_message(
+        self,
+        from_session_id: str,
+        to_session_id: str,
+        content: str,
+        *,
+        kind: str = "message",
+        delivery: str = "auto",
+    ) -> dict:
         """统一消息路由：将消息从 from_session 发送到 to_session。
 
-        所有 session 平等对待，不做方向校验（Main/Sub 区分）。
-        仅负责格式化消息头并入队到目标 session。
-
-        Args:
-            from_session_id: 发送方 session_id
-            to_session_id: 接收方 session_id
-            content: 消息内容
+        标头在这里生成。调用方传入的 content 是不带前缀的正文。
+        delivery="auto" 时，对方在忙就在它下一次模型调用前并入当前回合；"queue" 排到本轮之后。
+        CLI、工作流、定时任务和插件会话不支持并入，一律排队。
 
         Returns:
-            {"success": bool, "message": str}
+            成功时 {"success", "session_id", "delivery", "message"}；失败时带 code。
         """
         if not from_session_id or not to_session_id:
             return {"success": False, "code": "session_required", "message": "请指定发送方和目标会话"}
+        if kind not in ROUTE_KIND_LABELS:
+            return {"success": False, "code": "invalid_kind", "message": "不支持的消息类型"}
+        if delivery not in _ROUTE_DELIVERIES:
+            return {"success": False, "code": "invalid_delivery", "message": "不支持的投递方式"}
         from_session = self.sessions.get(from_session_id)
         if not from_session:
             return {"success": False, "message": f"未找到发送方会话 {from_session_id}"}
+
+        cold_error = await self._load_cold_sub_target(from_session_id, to_session_id)
+        if cold_error is not None:
+            return cold_error
 
         can_activate_cold_main = (
             self._is_ancestor_or_self(from_session_id, to_session_id)
@@ -194,7 +311,10 @@ class SessionManagerRoutingMixin:
                     to_session_id,
                     from_session_id,
                 )
-                return {"success": False, "message": f"未找到目标会话 {to_session_id}"}
+                if to_session_id not in self._storage_hold and self._route_node(to_session_id) is not None:
+                    return {"success": False, "code": "runtime_unavailable",
+                            "message": f"目标会话 {to_session_id} 当前无法装载，不能接收消息"}
+                return {"success": False, "code": "session_not_found", "message": f"未找到目标会话 {to_session_id}"}
         elif (
             to_session_id in self._cold_session_lru
             and to_session.runtime_kind == "native"
@@ -208,7 +328,8 @@ class SessionManagerRoutingMixin:
                 to_session = self.sessions.get(to_session_id) or to_session
 
         if to_session.runtime_kind == "native" and to_session.compiled_graph is None:
-            return {"success": False, "message": f"目标会话 {to_session_id} 的 Graph 未初始化"}
+            return {"success": False, "code": "runtime_unavailable",
+                    "message": f"目标会话 {to_session_id} 当前无法装载，不能接收消息"}
 
         # Scope 隔离：校验两个 session 是否在同一棵委派树内，或为直接发起关系本身
         from_root = self._get_delegation_root(from_session_id)
@@ -217,11 +338,8 @@ class SessionManagerRoutingMixin:
         if not same_tree and not self._is_direct_origin_pair(from_session_id, to_session_id):
             return {"success": False, "message": f"跨委派会话树通信不被允许 ({from_session_id[:8]} 与 {to_session_id[:8]} 不在同一棵树)"}
 
-        # 格式化消息头 + 内容
-        task = from_session.task_description[:100] if from_session.task_description else ""
-        header = self._format_agent_header(from_session_id, task)
+        header, agent_source = self._route_agent_header(from_session, from_session_id, to_session_id, kind)
         full_content = f"{header}\n\n{content}"
-
         recipient = None
         if to_session.runtime_kind == "native" and all(
             getattr(to_session, key, "") for key in ("workflow_id", "task_id", "node_id")
@@ -236,6 +354,9 @@ class SessionManagerRoutingMixin:
                 "attempt_count": state.attempt_count, "rejection_count": state.rejection_count,
             }
 
+        mergeable = delivery == "auto" and recipient is None and merge_available(to_session)
+        routed_delivery = self._route_delivery_result(to_session, mergeable=mergeable)
+
         # 入队到目标 session（按目标类型选择事件通道：main→chat，sub→events）
         from src.session_runtime.errors import RuntimeUnavailableError, session_runtime_failure
         try:
@@ -245,6 +366,8 @@ class SessionManagerRoutingMixin:
                 source=f"agent:{from_session_id}",
                 source_name=f"agent_{from_session_id}",
                 checkpoint_recipient=recipient,
+                agent_source=agent_source,
+                mergeable=mergeable,
                 event_callback=(
                     self._make_main_auto_callback(to_session_id)
                     if to_session.session_type == "main"
@@ -255,7 +378,12 @@ class SessionManagerRoutingMixin:
             return session_runtime_failure(error)
 
         logger.info(f"{from_session_id[:8]} -> {to_session_id[:8]}: {content[:80]}")
-        return {"success": True, "message": f"消息已发送到会话 {to_session_id}"}
+        return {
+            "success": True,
+            "session_id": to_session_id,
+            "delivery": routed_delivery,
+            "message": f"消息已发送到会话 {to_session_id}",
+        }
 
     # ============================================================
     # 废弃接口（保留兼容，内部转发到 route_message）

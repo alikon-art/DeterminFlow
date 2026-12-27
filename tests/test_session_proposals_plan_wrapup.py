@@ -424,9 +424,14 @@ def test_wrap_up_limits_blocked_state_and_turn_notifications(monkeypatch, tmp_pa
     async def scenario():
         mgr = SessionManager()
         routed: list[tuple[str, str, str]] = []
+        kinds: list[str] = []
 
-        async def fake_route(from_session_id: str, to_session_id: str, content: str):
+        async def fake_route(
+            from_session_id: str, to_session_id: str, content: str, *, kind: str = "message", delivery: str = "auto",
+        ):
+            del delivery
             routed.append((from_session_id, to_session_id, content))
+            kinds.append(kind)
             return {"success": True}
 
         mgr.route_message = fake_route
@@ -473,12 +478,14 @@ def test_wrap_up_limits_blocked_state_and_turn_notifications(monkeypatch, tmp_pa
             "", reported_to_parent=False, reported_to_origin=False, source="agent:origin-w",
         )
         assert routed == [
-            ("child-w", "origin-w", "[会话 child-w「重构路由」本轮结束] 已迁完 3 个接口并跑过单测。 详细输出正文"),
-            ("child-w", "origin-w", "[会话 child-w「重构路由」本轮结束] 已迁完 3 个接口并跑过单测。"),
+            ("child-w", "origin-w", "已迁完 3 个接口并跑过单测。 详细输出正文"),
+            ("child-w", "origin-w", "已迁完 3 个接口并跑过单测。"),
         ]
+        assert kinds == ["turn_end", "turn_end"]
 
         # CLI 通知（SessionHost）：同样支持带摘要和空回复补发
         routed.clear()
+        kinds.clear()
         cli_child = _make_main("child-cli-w", title="CLI任务", runtime_kind="cli_codex")
         cli_child.origin_session_id = "origin-w"
         cli_child._turn_wrap_up_recap = "CLI 已完成改动。"
@@ -487,9 +494,10 @@ def test_wrap_up_limits_blocked_state_and_turn_notifications(monkeypatch, tmp_pa
         await host._route_unreported_text("", source="agent:origin-w")
         await host._route_unreported_text("附言", source="agent:origin-w")
         assert routed == [
-            ("child-cli-w", "origin-w", "[会话 child-cli-w「CLI任务」本轮结束] CLI 已完成改动。"),
-            ("child-cli-w", "origin-w", "[会话 child-cli-w「CLI任务」本轮结束] CLI 已完成改动。 附言"),
+            ("child-cli-w", "origin-w", "CLI 已完成改动。"),
+            ("child-cli-w", "origin-w", "CLI 已完成改动。 附言"),
         ]
+        assert kinds == ["turn_end", "turn_end"]
 
     asyncio.run(scenario())
 

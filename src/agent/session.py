@@ -88,6 +88,7 @@ from src.agent.session_checkpoint import (
 from src.agent import turn_activity
 from src.agent.session_stop import SessionStopMixin, settle_checkpoint_cleanup
 from src.agent.session_follow_ups import STEER_DELIVERY, STEER_SETTLEMENT, SessionFollowUpsMixin
+from src.agent.session_merge import SessionMergeMixin
 from src.agent.input_receipt import InputReceiptMixin, InputNotReceivedError, unaccepted_input
 
 # ============================================================
@@ -239,7 +240,7 @@ from src.agent.session_usage import SessionUsageMixin, _serialize_tool_calls, _u
 
 class AgentSession(
     SessionBranchMixin, SessionCheckpointMixin, SessionStopMixin, InputReceiptMixin,
-    SessionHistoryMixin, SessionFollowUpsMixin,
+    SessionHistoryMixin, SessionFollowUpsMixin, SessionMergeMixin,
     SessionSetupMixin,
     SessionInboxMixin,
     SessionTurnMixin,
@@ -484,6 +485,11 @@ class SessionPersistenceManager:
                 await self.flush_all()
                 # A failed saver read leaves a paused queue. Probe one idle
                 # session per tick so recovery also works without a client.
+                for session in list(self._sessions.values()):
+                    if (session.merged_taken and not session.invocation_active
+                            and not session._invoke_lock.locked()):
+                        session.schedule_merge_reconciliation()
+                        break
                 for session in list(self._sessions.values()):
                     if (session.follow_ups_taken and session._follow_up_reconciling
                             and session._follow_up_reconcile_task is None

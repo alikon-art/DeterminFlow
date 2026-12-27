@@ -82,6 +82,21 @@ Manifest 只接受 Core 已声明的资源类型，资源路径必须位于当�
 校验不变。只有布尔值 `False` 生效，未标记工具继续严格绑定；同一图可混合两种声明，检查
 面板展示同一转换结果。不得将用户输入映射到此注册元数据。
 
+工具要返回图片时，把图片字节交给 `tool_image_result`，直接返回它的结果：
+
+```python
+from src.extension_api import tool_image_result
+
+return await tool_image_result(image_bytes, text="页面标题和网址")
+```
+
+说明文字最多 1500 个字符（按 JSON 编码后计），超出部分截掉。支持 PNG、JPEG、WebP 和 GIF，单张不超过 8 MiB。JPEG 或 PNG 的长边不超过 1600 像素、大小不超过
+2 MiB 时原样送给模型，其余先转换。会话记录只保存图片引用，图片按会话存放，每个会话保留最近
+200 张，删除或归档会话时一并删除。只有当前这一轮的图片会送给模型，每轮最多 8 张、合计 8 MiB，
+超出时保留最新的。会话和模型由 Core 从当前调用读取。模型配置写明不支持图片，或 CLI 运行时没有
+声明 `tools.images`（`TOOLS_IMAGES`）时，函数返回带原因的失败结果，不保存图片。失败原因见
+[工具结果契约](tool-results.md)。
+
 Extension 不应 import `src.web_server`、`src.agent.session_manager` 或 `src.workflow.manager` 等内部实现。需要的新能力应先以 Protocol/Facade 添加到 `src.extension_api`。
 
 Core 账号会话属于敏感的产品级内部服务，不是通用 Extension API。Host 只向官方来源的

@@ -75,7 +75,7 @@ def test_provider_context_window_can_be_updated_and_persisted(tmp_path: Path) ->
     persisted = json.loads(config_path.read_text(encoding="utf-8"))
     assert persisted["providers"]["demo"]["maxContextTokens"] == 64000
     assert manager.get_model_info("demo:demo-model")["maxContextTokens"] == 64000
-    assert manager.get_model_info("demo:demo-model")["supports_image_input"] is False
+    assert manager.get_model_info("demo:demo-model")["supports_image_input"] is True
 
 
 def test_provider_update_is_invisible_until_persistence_succeeds(tmp_path, monkeypatch):
@@ -102,7 +102,7 @@ def test_provider_update_is_invisible_until_persistence_succeeds(tmp_path, monke
     assert not config_path.with_suffix(".json.tmp").exists()
 
 
-def test_image_input_is_explicit_per_model_and_not_guessed_from_provider(tmp_path: Path) -> None:
+def test_image_input_is_on_unless_a_model_says_false(tmp_path: Path) -> None:
     config_path = tmp_path / "models_config.json"
     config_path.write_text(
         json.dumps({
@@ -114,7 +114,7 @@ def test_image_input_is_explicit_per_model_and_not_guessed_from_provider(tmp_pat
                     "models": ["gpt-4o", "o4-mini", "text-only"],
                     "models_config": {
                         "gpt-4o": {"supports_image_input": True},
-                        "o4-mini": {"supports_image_input": "true"},
+                        "o4-mini": {"supports_image_input": False},
                     },
                 }
             }
@@ -126,7 +126,7 @@ def test_image_input_is_explicit_per_model_and_not_guessed_from_provider(tmp_pat
     assert manager.get_model_info("openai:gpt-4o")["supports_image_input"] is True
     assert manager.get_model_capabilities("openai:gpt-4o")["supports_image_input"] is True
     assert manager.get_model_info("openai:o4-mini")["supports_image_input"] is False
-    assert manager.get_model_info("openai:text-only")["supports_image_input"] is False
+    assert manager.get_model_info("openai:text-only")["supports_image_input"] is True
 
 
 def test_provider_base_url_is_normalized_on_load(tmp_path: Path) -> None:
@@ -542,7 +542,7 @@ def test_no_provider_has_no_hardcoded_default(tmp_path: Path) -> None:
         "model_name": "",
         "maxContextTokens": DEFAULT_MAX_CONTEXT_TOKENS,
         "provider_name": "",
-        "supports_image_input": False,
+        "supports_image_input": True,
     }
 
 

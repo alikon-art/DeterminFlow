@@ -6,11 +6,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+from typing import Callable
 
 
 SOURCE_KINDS = frozenset({"session", "task", "cron"})
 PENDING_PROBE_LIMIT = 128
 PENDING_INTENT_MAX_BYTES = 8192
+_PLAIN_SESSION_PATH = re.compile(r"sessions/[^/\0]+\.json")
 
 
 def pending_directory(data_dir: Path) -> Path:
@@ -38,6 +41,53 @@ def source_is_pending(data_dir: Path, relative_path: str) -> bool:
         return False
     except (OSError, ValueError):
         return True
+
+
+def pending_source_checker(data_dir: Path) -> Callable[[str], bool]:
+    """``source_is_pending`` for many paths, from one unbounded listing of names.
+
+    Call it after reading the rows to check. A writer creates its intent before
+    it replaces the JSON and removes it only after the SQL commit, so a row that
+    was already outdated when read has an intent that the listing sees, or that
+    was completed before it and is equally absent for a per-path check.
+
+    ``data_dir`` is already resolved. Only ``sessions/<name>.json`` that is not
+    itself a symlink is compared by name, since such a path is its own canonical
+    form. Every other shape keeps the per-path function.
+    """
+    def exact(relative_path: str) -> bool:
+        return source_is_pending(data_dir, relative_path)
+
+    sessions = data_dir / "sessions"
+    try:
+        # Windows resolve() also normalizes case and short names.
+        if os.name == "nt" or sessions.resolve() != sessions:
+            return exact
+    except (OSError, RuntimeError, ValueError):
+        return exact
+    names: frozenset[str] = frozenset()
+    try:
+        directory = pending_directory(data_dir)
+        with os.scandir(directory) as entries:
+            names = frozenset(entry.name for entry in entries)
+        # A readable directory may still refuse lookups; those are unverifiable.
+        (directory / f"{'0' * 64}.json").lstat()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return lambda _relative_path: True
+
+    def check(relative_path: str) -> bool:
+        if (not _PLAIN_SESSION_PATH.fullmatch(relative_path)
+                or os.path.islink(f"{data_dir}/{relative_path}")):
+            return exact(relative_path)
+        try:
+            digest = hashlib.sha256(relative_path.encode()).hexdigest()
+        except UnicodeEncodeError:
+            return True
+        return f"{digest}.json" in names
+
+    return check
 
 
 def _validate_source_path(kind: str, relative: str) -> None:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from src.extension_api import ExtensionRightPane
 from src.extension_host.lifecycle import (
     ExtensionLifecycle,
     LifecycleCommandError,
@@ -152,6 +153,49 @@ endpoint = "{endpoint}"
     )
 
     with pytest.raises(ValueError, match="同源 /api/ 路径"):
+        parse_extension_manifest(manifest)
+
+
+def test_manifest_parses_right_pane_and_ignores_unknown_sections(tmp_path: Path) -> None:
+    # A Core that predates a section ignores it, so the plugin still installs.
+    declared = parse_extension_manifest(
+        _write_manifest(
+            tmp_path / "declared",
+            """
+[page]
+static_dir = "ui"
+
+[right_pane]
+label = "  浏览器  "
+icon = "not-a-core-icon"
+
+[section_from_a_newer_core]
+anything = 1
+""",
+        )
+    )
+    absent = parse_extension_manifest(_write_manifest(tmp_path / "absent"))
+
+    assert declared.right_pane == ExtensionRightPane(label="浏览器", icon="not-a-core-icon")
+    assert absent.right_pane is None
+
+
+@pytest.mark.parametrize(
+    ("sections", "message"),
+    [
+        ('[right_pane]\nlabel = "浏览器"', r"缺少 \[page\]"),
+        ('[page]\nstatic_dir = "ui"\n[right_pane]\nicon = "globe"', "缺少非空 right_pane.label"),
+        (f'[page]\nstatic_dir = "ui"\n[right_pane]\nlabel = "{"长" * 21}"', "不能超过 20 个字符"),
+        ('[page]\nstatic_dir = "ui"\n[right_pane]\nlabel = 1', "right_pane.label 必须是字符串"),
+        ('[page]\nstatic_dir = "ui"\n[right_pane]\nlabel = "A"\nicon = 1', "right_pane.icon 必须是字符串"),
+        ('[page]\nstatic_dir = "ui"\n[right_pane]\nlabel = "A"\nurl = "/"', "right_pane 包含不支持的字段: url"),
+        ('[page]\nstatic_dir = "ui"\n[[right_pane]]\nlabel = "A"', r"\[right_pane\] 必须是 TOML table"),
+    ],
+)
+def test_manifest_rejects_invalid_right_pane(tmp_path: Path, sections: str, message: str) -> None:
+    manifest = _write_manifest(tmp_path / "plugin", sections)
+
+    with pytest.raises(ValueError, match=message):
         parse_extension_manifest(manifest)
 
 

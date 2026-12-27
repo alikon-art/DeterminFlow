@@ -71,8 +71,13 @@ async def call_remote(
     )
     response.raise_for_status()
     payload = response.json()
+    # 旧版后端不返回 images。
+    images = [
+        types.ImageContent(type="image", data=image["data"], mimeType=image["mime_type"])
+        for image in payload.get("images") or []
+    ]
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=str(payload.get("content", "")))],
+        content=[types.TextContent(type="text", text=str(payload.get("content", ""))), *images],
         isError=bool(payload.get("is_error")),
     )
 

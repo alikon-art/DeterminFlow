@@ -443,6 +443,9 @@ class SessionCheckpointMixin:
         for key in ("source", "reasoning_content"):
             if kwargs.get(key):
                 entry[key] = kwargs[key]
+        agent_source = kwargs.get("agent_source")
+        if isinstance(agent_source, dict):
+            entry["agent_source"] = deepcopy(agent_source)
         reasoning = message_content_reasoning(message.content)
         if reasoning and "reasoning_content" not in entry:
             entry["reasoning_content"] = reasoning
@@ -600,6 +603,10 @@ class SessionCheckpointMixin:
                 self.session_checkpoint["abandon_after_steer_reconciliation"] = True
                 await self.async_save(force=True, strict=True)
                 return
+            if not await self._finish_taken_merged():
+                self._defer_merge_abandon()
+                await self.async_save(force=True, strict=True)
+                return
             if disabled and self.session_checkpoint.get("branches"):
                 self.session_checkpoint.setdefault("disabled_record_offset", len(self.record))
             self.session_checkpoint["abandoned"] = True
@@ -611,7 +618,7 @@ class SessionCheckpointMixin:
         if not checkpoint_enabled(self) or not (self.session_checkpoint or {}).get("thread_id"):
             return
         from src.agent.checkpoint_storage import CheckpointUnavailableError, require_checkpoint_available
-        if not await self._finish_taken_follow_ups():
+        if not await self._finish_taken_follow_ups() or not await self._finish_taken_merged():
             raise CheckpointUnavailableError()
         saver = await require_checkpoint_available()
         if saver is not None:

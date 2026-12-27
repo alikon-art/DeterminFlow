@@ -72,6 +72,29 @@ def test_extension_dependencies_load_before_dependents(tmp_path: Path):
     assert manager._load_order == ["base", "feature"]
 
 
+def test_statuses_carry_the_declared_right_pane(tmp_path: Path):
+    _write_manifest(tmp_path / "extensions" / "plain", "plain")
+    _write_manifest(tmp_path / "extensions" / "tabbed", "tabbed")
+    manifest = tmp_path / "extensions" / "tabbed" / "extension.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + '\n[page]\nstatic_dir = "ui"\n\n[right_pane]\nlabel = "浏览器"\nicon = "globe"\n',
+        encoding="utf-8",
+    )
+    (manifest.parent / "ui").mkdir()
+    (manifest.parent / "ui" / "index.html").write_text("<p>page</p>", encoding="utf-8")
+
+    manager = ExtensionManager(
+        tmp_path,
+        enabled=["plain", "tabbed"],
+        discover_entry_points=False,
+    )
+
+    statuses = {item["id"]: item for item in manager.get_statuses()}
+    assert statuses["tabbed"]["right_pane"] == {"label": "浏览器", "icon": "globe"}
+    assert statuses["plain"]["right_pane"] is None
+
+
 def test_missing_dependency_blocks_only_dependent_in_non_strict_mode(
     tmp_path: Path,
 ):

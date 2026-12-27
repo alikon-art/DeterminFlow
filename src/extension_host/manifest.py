@@ -11,6 +11,7 @@ from src.extension_api.models import (
     ExtensionHeaderStatus,
     ExtensionManifest,
     ExtensionPage,
+    ExtensionRightPane,
 )
 from src.plugin_system.models import (
     validate_plugin_id,
@@ -30,6 +31,7 @@ SUPPORTED_RESOURCE_TYPES = frozenset({
     "workflows",
     "script_libraries",
 })
+RIGHT_PANE_LABEL_MAX_LENGTH = 20
 
 
 def _string(
@@ -314,6 +316,37 @@ def parse_extension_manifest(manifest_path: Path) -> ExtensionManifest:
             refresh_endpoint=refresh_endpoint,
         )
 
+    right_pane_data = data.get("right_pane")
+    right_pane = None
+    if right_pane_data is not None:
+        if not isinstance(right_pane_data, dict):
+            raise ValueError("[right_pane] 必须是 TOML table")
+        unknown_right_pane_fields = sorted(
+            set(right_pane_data) - {"label", "icon"}
+        )
+        if unknown_right_pane_fields:
+            raise ValueError(
+                "right_pane 包含不支持的字段: "
+                + ", ".join(unknown_right_pane_fields)
+            )
+        right_pane_label = _string(
+            right_pane_data,
+            "label",
+            required=True,
+            context="right_pane",
+        )
+        if len(right_pane_label) > RIGHT_PANE_LABEL_MAX_LENGTH:
+            raise ValueError(
+                f"right_pane.label 不能超过 {RIGHT_PANE_LABEL_MAX_LENGTH} 个字符"
+            )
+        if page is None:
+            raise ValueError("声明 [right_pane] 时缺少 [page]")
+        # An icon name this Core does not know is passed on; the UI shows its default.
+        right_pane = ExtensionRightPane(
+            label=right_pane_label,
+            icon=_string(right_pane_data, "icon", context="right_pane"),
+        )
+
     return ExtensionManifest(
         extension_id=extension_id,
         name=string_values["name"],
@@ -335,4 +368,5 @@ def parse_extension_manifest(manifest_path: Path) -> ExtensionManifest:
         settings_description=settings_description,
         settings_order=settings_order,
         settings_section_id=settings_section_id,
+        right_pane=right_pane,
     )

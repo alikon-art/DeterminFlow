@@ -54,7 +54,7 @@ async def cleanup_saved_turn(session, *, expected_turn_id=None) -> bool:
         return False
     thread = ref["thread_id"]
     try:
-        if not await session._finish_taken_follow_ups():
+        if not await session._finish_taken_follow_ups() or not await session._finish_taken_merged():
             return False
         from src.agent.checkpoint_storage import require_checkpoint_available
         saver = await require_checkpoint_available()
@@ -86,7 +86,7 @@ async def acknowledge_turn_result(session, *, strict=True, expected_turn_id=None
     if result_saved(session):
         return await cleanup_saved_turn(session, expected_turn_id=turn)
     try:
-        if not await session._finish_taken_follow_ups():
+        if not await session._finish_taken_follow_ups() or not await session._finish_taken_merged():
             return False
         snapshot = await session.refresh_checkpoint_projection(persist=False, allow_active=True)
         if not _same_turn(session, ref, turn) or not native_turn_complete(session, snapshot):

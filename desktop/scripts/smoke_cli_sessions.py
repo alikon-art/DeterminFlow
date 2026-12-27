@@ -29,7 +29,7 @@ from desktop.scripts.smoke_backend import (
 
 LOGGER = logging.getLogger("desktop.smoke_cli_sessions")
 FAKE_CLI = Path(__file__).with_name("fake_claude_cli.py")
-OFFICIAL_PLUGINS = {"bishu-novel", "cli-agents", "public-api"}
+OFFICIAL_PLUGINS = {"bishu-novel", "browser", "cli-agents", "public-api"}
 CLI_RUNTIMES = {"cli_antigravity", "cli_claude", "cli_codex", "cli_cursor", "cli_grok"}
 PROVIDER_ID = "cli-smoke"
 # Variables that would point the stand-in or the plugin at the user's own accounts.

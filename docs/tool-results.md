@@ -165,6 +165,25 @@
 
 参数校验失败时，Core 把校验器给出的每个出错字段写入 `fix.fields`，不回显参数原文。
 
+## 工具图片原因
+
+插件工具用 `tool_image_result()` 返回图片。成功时 `data` 只有 `text` 和 `tool_image_ref`（`sha256`、`content_type`、`width`、`height`、`size`），不含图片数据。`text` 按 JSON 编码后的长度最多 1500 个字符，超出部分截掉并以“…”结尾：`tool_end` 事件只带结果的前 2000 个字符，整个结果须放得下，引用才能解析。失败时按下表填写：
+
+| `reason` | `code` | `retry` | 情况 |
+|---|---|---|---|
+| `workspace_image_unsupported_model` | `failed_precondition` | `ask_user` | 当前模型的配置写明不支持图片输入 |
+| `workspace_image_unsupported` | `failed_precondition` | `ask_user` | 不是支持的图片格式 |
+| `workspace_image_too_large` | `failed_precondition` | `ask_user` | 图片或本轮图片总量超过限制 |
+| `workspace_image_corrupt` | `failed_precondition` | `ask_user` | 图片损坏或与引用不一致 |
+| `tool_image_session_missing` | `failed_precondition` | `stop` | 调用时没有可用的会话 |
+| `tool_image_unsupported_runtime` | `failed_precondition` | `ask_user` | CLI 会话的运行时没有声明 `tools.images` |
+| `tool_image_storage_failed` | `unavailable` | `retry_later` | 图片保存失败 |
+| `tool_image_missing` | `not_found` | `refresh_first` | 送给模型时图片已不在或已损坏 |
+
+一轮里的图片超过上限时，Core 保留最新的。较早的结果在发给模型的副本里改为成功外壳，`data.image` 写明已被更新的截图取代。
+
+聊天记录按引用取图：`GET /api/sessions/{session_id}/tool-images/{sha256}`。权限与读取会话详情相同，只返回该会话自己的图片，响应可在浏览器里私有长缓存。摘要不合格式、图片不存在、会话已归档或删除时返回 404。
+
 ## 技能读取原因
 
 | `reason` | `code` | `retry` | 情况 |

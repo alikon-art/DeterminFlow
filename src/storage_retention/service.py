@@ -6,7 +6,9 @@ each with its own switches: units last active longer ago than the delete
 window are deleted, archived or not, and units past the archive window are
 packed. Nothing runs while every switch is off or the runtime is draining.
 A pinned conversation is never touched by a pass; while the pins cannot be
-read, a pass leaves every conversation alone. ``archive_now`` archives one
+read, a pass leaves every conversation alone. A pass that is under way ends
+between two units once the runtime drains or the service stops; the next pass
+takes up the rest. ``archive_now`` archives one
 conversation on request with the same checks, whatever the switches say.
 """
 from __future__ import annotations
@@ -36,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 FIRST_RUN_DELAY_SECONDS = 300
 RUN_INTERVAL_SECONDS = 3600
-UNITS_PER_ACTION = 200
+UNITS_PER_ACTION = 2000
 # Archiving now ignores how long a conversation has been idle.
 NO_CUTOFF = datetime(9999, 12, 31, tzinfo=timezone.utc)
 # A window that just switched away from the conversation may still be closing.
@@ -69,6 +71,10 @@ class ArchiveRefused(RuntimeError):
     def __init__(self, code: str):
         super().__init__(REFUSAL_MESSAGES.get(code, f"暂不能归档（{code}）"))
         self.code = code
+
+
+class _PassInterrupted(Exception):
+    """The runtime drains or the service stops; the units left wait for a later pass."""
 
 
 class StorageRetentionService:
@@ -168,9 +174,12 @@ class StorageRetentionService:
                         units, not_due[group] = await self._discover(
                             group, entries, cron_ids, headers, cutoff, removed, pinned=pinned or frozenset())
                         for unit in units[:UNITS_PER_ACTION]:
+                            self._ensure_pass_may_continue()
                             if await self._remove_live_unit(unit, cutoff, now, pack=pack, result=result,
                                                             skipped=skipped, removed=removed):
                                 result["archived" if pack else "deleted"] += 1
+            except _PassInterrupted:
+                result["status"] = "interrupted"
             except Exception as exc:
                 logger.exception("存储自动管理未能完成本轮")
                 result["status"] = "failed"
@@ -183,6 +192,15 @@ class StorageRetentionService:
                         trigger, result["status"], result["archived"], result["deleted"],
                         result["errors"], result["skipped"])
             return result
+
+    def _ensure_pass_may_continue(self) -> None:
+        # Unloading a conversation can swallow the cancellation stop() sends, so the event is checked too.
+        if self._stop_event.is_set():
+            raise _PassInterrupted
+        try:
+            ensure_accepting_user_turns()
+        except RuntimeDraining as exc:
+            raise _PassInterrupted from exc
 
     async def _read_pins(self) -> frozenset[str] | None:
         """The pinned conversations; None when the pins file cannot be read."""
@@ -347,6 +365,7 @@ class StorageRetentionService:
                    and (last_active := parse_timestamp(meta.get("last_active_at"))) is not None
                    and last_active <= cutoff]
         for meta in expired[:UNITS_PER_ACTION]:
+            self._ensure_pass_may_continue()
             try:
                 await self._delete_archive(str(meta["unit_id"]))
                 result["deleted"] += 1

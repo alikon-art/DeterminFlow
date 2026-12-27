@@ -136,6 +136,5 @@ def test_removed_drivers_and_servers_are_not_dependencies() -> None:
     for name in ("pyproject.toml", "requirements.txt", "requirements-all.txt", "requirements-dev.txt",
                  "requirements.lock", "requirements-all.lock", "requirements-dev.lock"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        for package in ("psycopg", "asyncpg", "langgraph-checkpoint-postgres", "gunicorn", "hindsight-client",
-                        "pillow"):
+        for package in ("psycopg", "asyncpg", "langgraph-checkpoint-postgres", "gunicorn", "hindsight-client"):
             assert package not in text.lower(), f"{name}: {package}"

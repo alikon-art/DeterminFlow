@@ -174,6 +174,22 @@ class SessionSetupMixin:
         # Set when the turn ends early without a terminal error (recursion
         # limit, content safety or content filter): it did not complete.
         self._turn_interrupted: bool = False
+        # 本轮异常通知只发一次。这些标记不写入会话文件，进程重启后的通知不在这一波。
+        self._turn_notice_sent: bool = False
+        self._turn_reported_parent: bool = False
+        self._turn_reported_origin: bool = False
+        # 本轮用 send_message 回报过的会话，和送达本轮的会话间消息来源（agent_source）。
+        self._turn_reported_targets: set[str] = set()
+        self._turn_agent_sources: list[dict[str, Any]] = []
+        self._turn_source: str = "human"
+        self._turn_stopped_by_tool: bool = False
+        # 整轮撤回后留下的代理输入，随会话持久化。格式见 session_held。
+        self.held_messages: list[dict[str, Any]] = []
+        # 每轮换一个新对象，stop_session 在等待前先取引用。
+        self._turn_outcome: dict[str, bool] = {"rolled_back": False}
+        self._turn_agent_input: dict[str, Any] | None = None
+        self._first_task_input: dict[str, Any] | None = None
+        self._interrupted_by_shutdown: bool = False
 
         # External resolvers may suspend a tool call without fabricating a
         # ToolMessage for the model. The original model tool_call_id remains
@@ -257,6 +273,9 @@ class SessionSetupMixin:
 
         self._consumer_task: asyncio.Task | None = None
         self._native_inbox_closed = False
+        # stop_session 每次清队列加一。已出队、还在等锁的消息据此作废。
+        self._inbox_generation: int = 0
+        self._inbox_waiting_message: SessionMessage | None = None
         self._inbox_ready_event: asyncio.Event = asyncio.Event()
 
 
@@ -282,6 +301,7 @@ class SessionSetupMixin:
         self._save_dirty: bool = False
         self._save_lock: asyncio.Lock = asyncio.Lock()
         self._init_follow_ups()
+        self._init_merge()
         self._invoke_waiters = 0
         self.storage_revision: int = 0
 

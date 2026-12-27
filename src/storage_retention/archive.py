@@ -11,7 +11,8 @@ leaves the sources, the package, or both, never neither. A later run carries
 the members that are already gone over from the earlier package.
 
 Archiving leaves checkpoint threads and session workspaces alone: a restored
-unit is complete again. They are removed when the unit is deleted.
+unit is complete again. They are removed when the unit is deleted. Images
+returned by tools are neither packed nor kept.
 """
 from __future__ import annotations
 
@@ -154,6 +155,7 @@ def archive_unit(unit: StorageUnit, *, data_dir: Path, archive_dir: Path,
     nothing is removed. Returns the manifest, which names the checkpoint
     threads and sub-session workspaces a later deletion has to clear.
     """
+    from src.core.tool_images import remove_session_images
     from src.session_index.sync import remove_source
 
     data_dir = Path(data_dir).resolve()
@@ -276,6 +278,9 @@ def archive_unit(unit: StorageUnit, *, data_dir: Path, archive_dir: Path,
             manifest["members"] = sorted(contents)
             _write_package(package, manifest, contents, int(now.timestamp()))
 
+        # Images are not packed; they go while the conversation is still on disk, for the same reason.
+        for session_id in manifest["session_ids"]:
+            remove_session_images(session_id, data_dir=data_dir)
         # The conversation itself goes last: an interrupted run leaves it on disk,
         # so the next pass finds the unit again and finishes it.
         for session_id in present:

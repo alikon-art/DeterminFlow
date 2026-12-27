@@ -587,6 +587,14 @@ class ExtensionManager(
                     if getattr(manifest, "header_status", None) is not None
                     else None
                 ),
+                "right_pane": (
+                    {
+                        "label": manifest.right_pane.label,
+                        "icon": manifest.right_pane.icon,
+                    }
+                    if getattr(manifest, "right_pane", None) is not None
+                    else None
+                ),
             })
         return result
 
